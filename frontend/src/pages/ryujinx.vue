@@ -7,7 +7,7 @@
           <p class="section-description">管理 {{ selectedEmulatorName }} 模拟器的安装、版本和运行</p>
         </div>
         <v-select
-          v-model="selectedBranch"
+          :model-value="selectedBranch"
           :items="availableBranch"
           item-title="text"
           item-value="value"
@@ -149,7 +149,7 @@
             <v-btn
               color="info"
               variant="flat"
-              :disabled="isRunningInstall || isLoadingRyujinxVersions"
+              :disabled="isRunningInstall || !installTarget"
               @click="installRyujinx"
             >安装模拟器</v-btn>
           </div>
@@ -247,10 +247,10 @@
 </template>
 
 <script setup lang="ts">
-import {computed, onBeforeMount, ref} from "vue";
+import {computed, onBeforeMount, onUnmounted, ref} from "vue";
 import {useConsoleDialogStore} from "@/stores/ConsoleDialogStore";
 import {useConfigStore} from "@/stores/ConfigStore";
-import type {CommonResponse} from "@/types";
+import {useEmulatorReleases} from "@/utils/emulatorReleases";
 import {useAppStore} from "@/stores/app";
 import markdown from "@/utils/markdown";
 import {mdiInformationOutline, mdiPlay, mdiTrashCanOutline} from "@mdi/js";
@@ -270,19 +270,12 @@ import {
   askAndUpdateRyujinxPath as askAndUpdateRyujinxPathApi,
   startRyujinx as startRyujinxApi,
   detectFirmwareVersion as detectFirmwareVersionApi,
-  getRyujinxChangeLogs,
-  getPlatform
+  getRyujinxChangeLogs
 } from "@/utils/tauri";
 
-let allRyujinxReleaseInfos = ref<{tag_name: string}[]>([])
 let historyPathList = ref<string[]>([])
 let selectedRyujinxPath = ref('')
-let targetRyujinxVersion = ref('')
 let isRunningInstall = ref(false)
-let isLoadingRyujinxVersions = ref(false)
-let ryujinxVersionsLoadFailed = ref(false)
-let platform = ref('')
-let changeLogHtml = ref('<p>加载中...</p>')
 let firmwareWarningMsg = ref(`一般来说，更新固件并不会改善你的游戏体验。只要你的模拟器能够正常识别游戏，并且游戏内的字体显示正常，
 那么你就不需要更新固件。其他问题，比如游戏内材质错误、帧率低等问题与固件无关，可以通过更换模拟器版本或者使用 mod 来解决。
 `)
@@ -319,57 +312,60 @@ function showNotice(type: 'info' | 'success' | 'warning' | 'error', content: str
   })
 }
 
-let latestRyujinxVersion = computed(() => {
-  if (ryujinxVersionsLoadFailed.value) return "加载失败"
-  if (allRyujinxReleaseInfos.value.length > 0) {
-    return allRyujinxReleaseInfos.value[0]['tag_name']
-  }
-  return "加载中"
+const releases = useEmulatorReleases({
+  branch: selectedBranch,
+  loadVersions: getAllRyujinxVersions,
+  loadLog: getRyujinxChangeLogs,
+  renderLog: markdown.parse,
+  onVersionError(error) {
+    if (error === undefined) {
+      cds.appendConsoleMessage('ryujinx 版本信息加载异常.')
+    } else {
+      cds.appendConsoleMessage('ryujinx 版本信息加载异常: ' + error)
+      console.error('获取 Ryujinx 版本信息失败:', error)
+    }
+  },
+  onLogError(error) {
+    console.error('加载变更日志失败:', error)
+  },
 })
+const {
+  loading: isLoadingRyujinxVersions,
+  failed: ryujinxVersionsLoadFailed,
+  targetVersion: targetRyujinxVersion,
+  changeLogHtml,
+  installTarget,
+  refreshLog: loadChangeLog,
+} = releases
+const latestRyujinxVersion = computed(() =>
+  ryujinxVersionsLoadFailed.value ? '加载失败' : releases.versions.value[0] ?? '加载中'
+)
+let context = 0
+let unmounted = false
+let pathChanges = Promise.resolve()
 
-let isMacOS = computed(() => platform.value === 'macos')
+function beginContext() {
+  const request = ++context
+  releases.invalidate()
+  return () => !unmounted && request === context
+}
 
 onBeforeMount(async () => {
-  platform.value = await getPlatform()
-  await configStore.reloadConfig()
+  const isCurrent = beginContext()
+  await configStore.reloadConfig(isCurrent)
   await loadHistoryPathList()
+  if (!isCurrent()) return
   appStore.updateAvailableFirmwareInfos()
   selectedRyujinxPath.value = configStore.config.ryujinx.path
   selectedBranch.value = configStore.config.ryujinx.branch
-  updateRyujinxReleaseInfos()
+  void releases.refreshVersions()
   updateLastOpenEmuPage('ryujinx')
 })
 
-async function updateRyujinxReleaseInfos() {
-  const branch = selectedBranch.value
-  isLoadingRyujinxVersions.value = true
-  ryujinxVersionsLoadFailed.value = false
-  allRyujinxReleaseInfos.value = []
-  targetRyujinxVersion.value = "加载中..."
-  try {
-    const data = await getAllRyujinxVersions(branch)
-    if (selectedBranch.value !== branch) return
-    if (data.code === 0) {
-      const infos = data.data || []
-      allRyujinxReleaseInfos.value = infos.map(v => ({ tag_name: v }))
-      targetRyujinxVersion.value = infos[0] ?? ''
-    } else {
-      cds.appendConsoleMessage('ryujinx 版本信息加载异常.')
-      ryujinxVersionsLoadFailed.value = true
-      targetRyujinxVersion.value = "加载失败"
-    }
-  } catch (error) {
-    if (selectedBranch.value !== branch) return
-    cds.appendConsoleMessage('ryujinx 版本信息加载异常: ' + error)
-    console.error('获取 Ryujinx 版本信息失败:', error)
-    ryujinxVersionsLoadFailed.value = true
-    targetRyujinxVersion.value = "加载失败"
-  } finally {
-    if (selectedBranch.value === branch) {
-      isLoadingRyujinxVersions.value = false
-    }
-  }
-}
+onUnmounted(() => {
+  unmounted = true
+  beginContext()
+})
 
 async function loadHistoryPathList() {
   try {
@@ -381,19 +377,36 @@ async function loadHistoryPathList() {
 }
 
 async function updateRyujinxPathFunc() {
+  const path = selectedRyujinxPath.value
+  await changeRyujinxPath(() => updateRyujinxPath(path), false)
+}
+
+async function changeRyujinxPath(
+  update: () => Promise<{ code: number; msg?: string }>,
+  keepBranchIfUnchanged: boolean,
+) {
+  const isCurrent = beginContext()
   try {
-    await updateRyujinxPath(selectedRyujinxPath.value)
+    const queued = pathChanges.then(update)
+    pathChanges = queued.then(() => {}, () => {})
+    const response = await queued
+    if (!isCurrent()) return
+    if (response.code !== 0) throw new Error(response.msg || '更新路径失败')
     const oldBranch = configStore.config.ryujinx.branch
-    await configStore.reloadConfig()
-    selectedRyujinxPath.value = configStore.config.ryujinx.path
-    selectedBranch.value = configStore.config.ryujinx.branch
-    await loadHistoryPathList()
-    if (oldBranch !== configStore.config.ryujinx.branch) {
-      updateRyujinxReleaseInfos()
+    if (await configStore.reloadConfig(isCurrent) && isCurrent()) {
+      const { branch, path } = configStore.config.ryujinx
+      selectedRyujinxPath.value = path
+      if (!keepBranchIfUnchanged || branch !== oldBranch) selectedBranch.value = branch
+      void releases.refreshVersions()
+      await loadHistoryPathList()
+      if (keepBranchIfUnchanged) cds.appendConsoleMessage(response.msg || '路径更新成功')
     }
   } catch (error) {
+    if (!isCurrent()) return
     console.error('更新 Ryujinx 路径失败:', error)
-    cds.appendConsoleMessage('更新路径失败: ' + error)
+    cds.appendConsoleMessage((keepBranchIfUnchanged ? '操作取消或失败: ' : '更新路径失败: ') + error)
+    selectedRyujinxPath.value = configStore.config.ryujinx.path
+    void releases.refreshVersions()
   }
 }
 
@@ -407,12 +420,16 @@ async function deleteHistoryPath(targetPath: string) {
 }
 
 async function detectRyujinxVersion() {
+  const currentContext = context
+  const isCurrent = () => !unmounted && currentContext === context
   try {
     const data = await detectRyujinxVersionApi()
     if (data.code === 0) {
-      await configStore.reloadConfig()
-      selectedBranch.value = configStore.config.ryujinx.branch
-      updateRyujinxReleaseInfos()
+      if (await configStore.reloadConfig(isCurrent) && isCurrent()) {
+        beginContext()
+        selectedBranch.value = configStore.config.ryujinx.branch
+        void releases.refreshVersions()
+      }
       cds.appendConsoleMessage('Ryujinx 版本检测完成')
     } else {
       cds.appendConsoleMessage('检测 Ryujinx 版本时发生异常')
@@ -424,13 +441,17 @@ async function detectRyujinxVersion() {
 }
 
 async function installRyujinx() {
+  const target = installTarget.value
+  if (!target || isRunningInstall.value) return
+  const currentContext = context
+  const isCurrent = () => !unmounted && currentContext === context
   isRunningInstall.value = true
   try {
-    const resp = await installRyujinxApi(targetRyujinxVersion.value, selectedBranch.value)
+    const resp = await installRyujinxApi(target.version, target.branch)
     isRunningInstall.value = false
     cds.appendConsoleMessage(resp.msg || '安装完成')
     if (resp.code === 0) {
-      configStore.reloadConfig()
+      void configStore.reloadConfig(isCurrent)
     }
   } catch (error) {
     isRunningInstall.value = false
@@ -462,23 +483,7 @@ async function askAndUpdateRyujinxPath() {
   cds.appendConsoleMessage('建议新建目录单独存放')
   cds.appendConsoleMessage('=============================================')
   showNotice('info', '选择的目录将作为存放模拟器的根目录，建议新建目录单独存放', false)
-  try {
-    const data = await askAndUpdateRyujinxPathApi()
-    if (data.code === 0) {
-      const oldBranch = configStore.config.ryujinx.branch
-      await configStore.reloadConfig()
-      if (oldBranch !== configStore.config.ryujinx.branch) {
-        selectedBranch.value = configStore.config.ryujinx.branch
-        updateRyujinxReleaseInfos()
-      }
-      await loadHistoryPathList()
-      selectedRyujinxPath.value = configStore.config.ryujinx.path
-      cds.appendConsoleMessage(data.msg || '路径更新成功')
-    }
-  } catch (error) {
-    console.error('更新 Ryujinx 路径失败:', error)
-    cds.appendConsoleMessage('操作取消或失败: ' + error)
-  }
+  await changeRyujinxPath(askAndUpdateRyujinxPathApi, true)
 }
 
 async function startRyujinx() {
@@ -504,28 +509,14 @@ async function detectFirmwareVersion() {
   }
 }
 
-async function switchRyujinxBranch() {
-  try {
-    // Note: switch_ryujinx_branch API not yet implemented, using update_ryujinx_path instead
-    await configStore.reloadConfig()
-    await updateRyujinxReleaseInfos()
-  } catch (error) {
-    console.error('切换分支失败:', error)
-    cds.appendConsoleMessage('切换分支失败: ' + error)
-  }
-}
-
-async function loadChangeLog() {
-  try {
-    const resp = await getRyujinxChangeLogs(selectedBranch.value)
-    if (resp.code === 0) {
-      changeLogHtml.value = markdown.parse(resp.data || '')
-    } else {
-      changeLogHtml.value = '<p>加载失败。</p>'
-    }
-  } catch (error) {
-    console.error('加载变更日志失败:', error)
-    changeLogHtml.value = '<p>加载失败。</p>'
+async function switchRyujinxBranch(value: string) {
+  selectedBranch.value = value
+  const isCurrent = beginContext()
+  await pathChanges
+  await configStore.reloadConfig(isCurrent)
+  if (isCurrent()) {
+    selectedRyujinxPath.value = configStore.config.ryujinx.path
+    await releases.refreshVersions()
   }
 }
 

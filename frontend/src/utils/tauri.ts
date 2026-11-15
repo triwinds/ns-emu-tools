@@ -173,13 +173,15 @@ export const Events = {
 export async function invokeCommand<T>(
   cmd: string,
   args?: Record<string, unknown>,
-  options: { notifyOnError?: boolean } = {},
+  options: { notifyOnError?: boolean; isCurrent?: () => boolean } = {},
 ): Promise<T> {
   try {
     return await invoke<T>(cmd, args)
   } catch (error) {
-    console.error(`Tauri command error [${cmd}]:`, error)
-    showGlobalError(cmd, error, options.notifyOnError !== false)
+    if (options.isCurrent?.() !== false) {
+      console.error(`Tauri command error [${cmd}]:`, error)
+      showGlobalError(cmd, error, options.notifyOnError !== false)
+    }
     throw error
   }
 }
@@ -421,8 +423,8 @@ export interface Storage {
 // ============ Yuzu API ============
 
 /** 获取所有 Yuzu 版本 */
-export async function getAllYuzuVersions(branch: string) {
-  return invokeCommand<ApiResponse<string[]>>('get_all_yuzu_versions', { branch })
+export async function getAllYuzuVersions(branch: string, isCurrent?: () => boolean) {
+  return invokeCommand<ApiResponse<string[]>>('get_all_yuzu_versions', { branch }, { isCurrent })
 }
 
 /** 安装 Yuzu */
@@ -479,8 +481,8 @@ export async function updateYuzuPath(newPath: string) {
 }
 
 /** 获取 Yuzu 变更日志 */
-export async function getYuzuChangeLogs(branch?: string) {
-  return invokeCommand<ApiResponse<string>>('get_yuzu_change_logs_command', { branch })
+export async function getYuzuChangeLogs(branch?: string, isCurrent?: () => boolean) {
+  return invokeCommand<ApiResponse<string>>('get_yuzu_change_logs_command', { branch }, { isCurrent })
 }
 
 /** 安装固件到 Yuzu */
@@ -491,8 +493,8 @@ export async function installFirmwareToYuzu(firmwareVersion: string | null) {
 }
 
 /** 切换 Yuzu 分支 */
-export async function switchYuzuBranch(branch: string) {
-  return invokeCommand<ApiResponse<void>>('switch_yuzu_branch', { branch })
+export async function switchYuzuBranch(branch: string, isCurrent?: () => boolean) {
+  return invokeCommand<ApiResponse<void>>('switch_yuzu_branch', { branch }, { isCurrent })
 }
 
 /** 取消下载（统一接口） */
@@ -508,12 +510,12 @@ export async function deleteHistoryPath(emuType: string, path: string) {
 // ============ Ryujinx API ============
 
 /** 获取所有 Ryujinx 版本 */
-export async function getAllRyujinxVersions(branch: string) {
+export async function getAllRyujinxVersions(branch: string, isCurrent?: () => boolean) {
   // 原版 Mainline / Canary 服务已下线，查询失败时保留日志，不显示报错气泡。
   return invokeCommand<ApiResponse<string[]>>(
     'get_all_ryujinx_versions_command',
     { branch },
-    { notifyOnError: branch === 'nextendo' },
+    { notifyOnError: branch === 'nextendo', isCurrent },
   )
 }
 
@@ -551,8 +553,8 @@ export async function detectRyujinxBranch() {
 }
 
 /** 获取 Ryujinx 变更日志 */
-export async function getRyujinxChangeLogs(branch: string) {
-  return invokeCommand<ApiResponse<string>>('get_ryujinx_change_logs_command', { branch })
+export async function getRyujinxChangeLogs(branch: string, isCurrent?: () => boolean) {
+  return invokeCommand<ApiResponse<string>>('get_ryujinx_change_logs_command', { branch }, { isCurrent })
 }
 
 /** 安装固件到 Ryujinx */

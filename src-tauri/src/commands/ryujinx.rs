@@ -3,7 +3,9 @@
 //! 暴露给前端的 Ryujinx 管理命令
 
 use crate::commands::wait_for_emulator_exit;
+use crate::config::get_config;
 use crate::models::response::ApiResponse;
+use crate::services::emulator_install::install_root;
 use crate::services::installer::{
     error_step, install_steps, pending_step, running_step, success_step, InstallReporter, StepKind,
 };
@@ -35,6 +37,8 @@ pub async fn install_ryujinx_by_version_command(
     branch: String,
     window: Window,
 ) -> Result<ApiResponse<()>, String> {
+    let config = get_config();
+    let root = install_root(&config.ryujinx.path);
     info!("安装 Ryujinx {} 版本: {}", branch, target_version);
     let reporter = InstallReporter::from_window(window.clone());
     reporter.start(install_steps(format!("下载 Ryujinx {}", branch)));
@@ -55,7 +59,8 @@ pub async fn install_ryujinx_by_version_command(
         }
     }
 
-    if let Err(error_message) = wait_for_emulator_exit(&window, "Ryujinx", is_ryujinx_running).await
+    if let Err(error_message) =
+        wait_for_emulator_exit(&window, "Ryujinx", || is_ryujinx_running_at(&root)).await
     {
         info!("安装已取消: {}", error_message);
         reporter.finish(false, Some("安装已取消".to_string()));
@@ -64,7 +69,7 @@ pub async fn install_ryujinx_by_version_command(
 
     // 安装
     let reporter_clone = reporter.clone();
-    let result = install_ryujinx_by_version(&target_version, &branch, move |event| {
+    let result = install_ryujinx_at(&target_version, &branch, config, root, move |event| {
         reporter_clone.emit(event);
     })
     .await;

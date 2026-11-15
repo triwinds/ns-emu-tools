@@ -7,7 +7,7 @@
           <p class="section-description">管理 {{ selectedEmulatorName }} 模拟器的安装、版本和运行</p>
         </div>
         <v-select
-          v-model="selectedBranch"
+          :model-value="selectedBranch"
           :items="availableBranch"
           item-title="text"
           item-value="value"
@@ -145,7 +145,7 @@
             <v-btn
               color="info"
               variant="flat"
-              :disabled="isRunningInstall || isLoadingYuzuVersions || !isBranchAvailable"
+              :disabled="isRunningInstall || !installTarget"
               @click="installYuzuHandler"
             >安装模拟器</v-btn>
           </div>
@@ -246,7 +246,7 @@
 <script setup lang="ts">
 import {computed, onBeforeMount, onMounted, onUnmounted, ref} from "vue";
 import {useConfigStore} from "@/stores/ConfigStore";
-import type {CommonResponse} from "@/types";
+import {confirmedYuzuInstallTarget, useEmulatorReleases} from "@/utils/emulatorReleases";
 import {useAppStore} from "@/stores/app";
 import {useConsoleDialogStore} from "@/stores/ConsoleDialogStore";
 import {mdiInformationOutline, mdiPlay, mdiTrashCanOutline} from "@mdi/js";
@@ -258,7 +258,6 @@ import DialogTitle from "@/components/DialogTitle.vue";
 import { open } from '@tauri-apps/plugin-dialog'
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import {
-  extractErrorMessage,
   getAllYuzuVersions,
   switchYuzuBranch as switchBranchAPI,
   installYuzu as installYuzuAPI,
@@ -279,14 +278,9 @@ import {
   type NotifyMessage
 } from '@/utils/tauri'
 
-let allYuzuReleaseVersions = ref<string[]>([])
-let targetYuzuVersion = ref('项目已被关闭')
 let isRunningInstall = ref(false)
-let isBranchAvailable = ref(false)
-let isLoadingYuzuVersions = ref(false)
 let historyPathList = ref<string[]>([])
 let selectedYuzuPath = ref('')
-let changeLogHtml = ref('<p>加载中...</p>')
 let firmwareInstallationWarning = ref(false)
 const md = ref(`
 一般来说，更新固件并不会改善你的游戏体验。只要你的模拟器能够正常识别游戏，并且游戏内的字体显示正常，
@@ -368,16 +362,60 @@ let selectedEmulatorName = computed(() => {
 })
 
 let availableBranch = ref(branches)
-let selectedBranch = ref('')
-let latestYuzuVersion = computed(() => {
-  if (allYuzuReleaseVersions.value.length > 0) {
-    return allYuzuReleaseVersions.value[0]
-  }
-  if (!isBranchAvailable.value) {
-    return '项目已被关闭'
-  }
-  return "加载中"
+const selectedBranch = ref('')
+const branchConfirmed = ref(false)
+let context = 0
+let unmounted = false
+let mutations = Promise.resolve()
+
+const releases = useEmulatorReleases({
+  branch: selectedBranch,
+  isAvailable: value => !!value && (!branchMap[value] || branchMap[value].available),
+  loadVersions: getAllYuzuVersions,
+  loadLog: getYuzuChangeLogs,
+  renderLog: markdown.parse,
+  onVersionError(error) {
+    if (error !== undefined) {
+      consoleDialogStore.appendConsoleMessage('加载版本失败: ' + error)
+    } else {
+      const message = 'yuzu 版本信息加载异常.'
+      consoleDialogStore.appendConsoleMessage(message)
+      showNotice('error', message)
+    }
+  },
 })
+const {
+  available: isBranchAvailable,
+  loading: isLoadingYuzuVersions,
+  targetVersion: targetYuzuVersion,
+  changeLogHtml,
+  refreshLog: loadChangeLog,
+} = releases
+const installTarget = computed(() =>
+  confirmedYuzuInstallTarget(releases.installTarget.value, branch.value, branchConfirmed.value)
+)
+const latestYuzuVersion = computed(() =>
+  releases.versions.value[0] ?? (isBranchAvailable.value ? '加载中' : '项目已被关闭')
+)
+
+function beginContext() {
+  const request = ++context
+  branchConfirmed.value = false
+  releases.invalidate()
+  return () => !unmounted && request === context
+}
+
+function queueMutation(action: () => Promise<void>) {
+  const queued = mutations.then(action)
+  mutations = queued.catch(() => {})
+  return queued
+}
+
+function loadConfiguredBranch() {
+  selectedBranch.value = branch.value
+  branchConfirmed.value = true
+  return releases.refreshVersions()
+}
 
 async function loadHistoryPathList() {
   const storage = await getStorage()
@@ -385,12 +423,13 @@ async function loadHistoryPathList() {
 }
 
 onBeforeMount(async () => {
+  const isCurrent = beginContext()
   await loadHistoryPathList()
-  await configStore.reloadConfig()
+  await configStore.reloadConfig(isCurrent)
+  if (!isCurrent()) return
   appStore.updateAvailableFirmwareInfos()
   selectedYuzuPath.value = configStore.config.yuzu.yuzu_path
-  selectedBranch.value = normalizeYuzuBranch(configStore.config.yuzu.branch)
-  handleSelectedBranchUpdate()
+  void loadConfiguredBranch()
   await updateLastOpenEmuPage('yuzu')
 })
 
@@ -399,72 +438,43 @@ let unlistenDownload: UnlistenFn | null = null
 
 onMounted(async () => {
   // 监听下载进度
-  unlistenDownload = await onDownloadProgress((event) => {
+  const unlisten = await onDownloadProgress((event) => {
     const progress: DownloadProgress = event.payload
     if (progress.percentage > 0) {
       const msg = `下载进度: ${progress.percentage.toFixed(1)}% - ${formatSize(progress.downloaded)} / ${formatSize(progress.total)} @ ${formatSpeed(progress.speed)}`
       consoleDialogStore.appendConsoleMessage(msg)
     }
   })
+  if (unmounted) unlisten()
+  else unlistenDownload = unlisten
 })
 
 onUnmounted(() => {
-  // 清理监听器
-  if (unlistenDownload) unlistenDownload()
+  unmounted = true
+  beginContext()
+  unlistenDownload?.()
 })
 
-async function updateYuzuReleaseVersions() {
-  console.log(selectedBranch.value)
-  if (selectedBranch.value in branchMap && !branchMap[selectedBranch.value].available) {
-    allYuzuReleaseVersions.value = []
-    targetYuzuVersion.value = "项目已被关闭"
-    isBranchAvailable.value = false
-    return
-  }
-  isBranchAvailable.value = true
-  isLoadingYuzuVersions.value = true
-  allYuzuReleaseVersions.value = []
-  targetYuzuVersion.value = "加载中..."
-
-  try {
-    const response = await getAllYuzuVersions(selectedBranch.value)
-    if (response.code === 0) {
-      console.log(response.data)
-      const infos = response.data || []
-      allYuzuReleaseVersions.value = infos
-      targetYuzuVersion.value = infos[0] ?? ''
-    } else {
-      const message = 'yuzu 版本信息加载异常.'
-      consoleDialogStore.appendConsoleMessage(message)
-      showNotice('error', message)
-      targetYuzuVersion.value = "加载失败"
+async function switchYuzuBranch(value: string) {
+  selectedBranch.value = value
+  const isCurrent = beginContext()
+  const saved = await queueMutation(async () => {
+    if (!isCurrent()) return
+    const response = await switchBranchAPI(value, isCurrent)
+    if (response.code !== 0) throw new Error(response.msg || '切换分支失败')
+    const loaded = await configStore.reloadConfig(isCurrent)
+    if (isCurrent()) {
+      if (loaded) selectedYuzuPath.value = configStore.yuzuConfig.yuzu_path
+      branchConfirmed.value = loaded && branch.value === value
     }
-  } catch (error) {
-    consoleDialogStore.appendConsoleMessage(`加载版本失败: ${error}`)
-    targetYuzuVersion.value = "加载失败"
-  } finally {
-    isLoadingYuzuVersions.value = false
+  }).then(() => true, error => {
+    if (isCurrent()) consoleDialogStore.appendConsoleMessage('切换分支失败: ' + error)
+    return false
+  })
+  if (isCurrent()) {
+    if (!saved) branchConfirmed.value = false
+    await releases.refreshVersions()
   }
-}
-
-function handleSelectedBranchUpdate() {
-  if (selectedBranch.value in branchMap && !branchMap[selectedBranch.value].available) {
-    allYuzuReleaseVersions.value = []
-    targetYuzuVersion.value = "项目已被关闭"
-    isBranchAvailable.value = false
-    isLoadingYuzuVersions.value = false
-    return
-  } else {
-    isBranchAvailable.value = true
-    updateYuzuReleaseVersions()
-  }
-}
-
-async function switchYuzuBranch() {
-  await switchBranchAPI(selectedBranch.value)
-  await configStore.reloadConfig()
-  allYuzuReleaseVersions.value = []
-  await handleSelectedBranchUpdate()
 }
 
 async function installFirmware() {
@@ -482,13 +492,20 @@ async function installFirmware() {
 }
 
 async function installYuzuHandler() {
+  const target = installTarget.value
+  if (!target || isRunningInstall.value) return
+  const currentContext = context
+  const isCurrent = () => !unmounted && currentContext === context
   isRunningInstall.value = true
   consoleDialogStore.persistentConsoleDialog = true
 
   try {
-    await installYuzuAPI(targetYuzuVersion.value, branch.value)
-    await configStore.reloadConfig()
-    selectedBranch.value = normalizeYuzuBranch(configStore.config.yuzu.branch)
+    await installYuzuAPI(target.version, target.branch)
+    await configStore.reloadConfig(isCurrent)
+    if (isCurrent() && selectedBranch.value !== branch.value) {
+      beginContext()
+      void loadConfiguredBranch()
+    }
     // 成功消息已经通过后端的 send_notify 发送，不需要在这里重复显示
   } catch (error) {
     // 错误消息已经通过 notify_message 事件发送，不需要在这里重复显示
@@ -508,38 +525,23 @@ async function detectFirmwareVersion() {
   }
 }
 
-async function loadChangeLog() {
-  try {
-    const response = await getYuzuChangeLogs(selectedBranch.value)
-    if (response.code === 0) {
-      changeLogHtml.value = markdown.parse(response.data || '')
-    } else {
-      changeLogHtml.value = '<p>加载失败。</p>'
-    }
-  } catch (error) {
-    changeLogHtml.value = '<p>加载失败。</p>'
-  }
-}
-
 async function detectYuzuVersionHandler() {
-  let previousBranch = branch.value
-
+  const currentContext = context
+  const isCurrent = () => !unmounted && currentContext === context
   try {
     const response = await detectYuzuVersionAPI()
-    await configStore.reloadConfig()
-    selectedBranch.value = normalizeYuzuBranch(configStore.config.yuzu.branch)
-
+    const loaded = await configStore.reloadConfig(isCurrent)
+    if (loaded && isCurrent() && selectedBranch.value !== branch.value) {
+      beginContext()
+      void loadConfiguredBranch()
+    }
     if (response.code === 0) {
-      console.log(previousBranch, branch.value)
-      if (previousBranch !== branch.value) {
-        await handleSelectedBranchUpdate()
-      }
       consoleDialogStore.appendConsoleMessage('Yuzu 版本检测完成')
     } else {
       consoleDialogStore.appendConsoleMessage('检测 yuzu 版本时发生异常')
     }
   } catch (error) {
-    consoleDialogStore.appendConsoleMessage(`检测版本失败: ${error}`)
+    consoleDialogStore.appendConsoleMessage('检测版本失败: ' + error)
   }
 }
 
@@ -567,28 +569,8 @@ async function modifyYuzuPath() {
   })
 
   if (selected && typeof selected === 'string') {
-    try {
-      await updateYuzuPathAPI(selected)
-
-      let oldBranch = configStore.config.yuzu.branch
-      await configStore.reloadConfig()
-      const newBranch = normalizeYuzuBranch(configStore.config.yuzu.branch)
-
-      if (normalizeYuzuBranch(oldBranch) !== newBranch) {
-        selectedBranch.value = newBranch
-        await handleSelectedBranchUpdate()
-      } else {
-        selectedBranch.value = newBranch
-      }
-
-      await loadHistoryPathList()
-      selectedYuzuPath.value = configStore.config.yuzu.yuzu_path
-      consoleDialogStore.appendConsoleMessage('路径更新成功')
-    } catch (error) {
-      consoleDialogStore.appendConsoleMessage(`更新路径失败: ${error}`)
-    }
+    await changeYuzuPath(selected)
   }
-
   await loadHistoryPathList()
 }
 
@@ -602,23 +584,29 @@ async function deleteHistoryPathHandler(targetPath: string) {
 }
 
 async function updateYuzuPathHandler() {
+  await changeYuzuPath(selectedYuzuPath.value)
+}
+
+async function changeYuzuPath(path: string) {
+  const isCurrent = beginContext()
   try {
-    await updateYuzuPathAPI(selectedYuzuPath.value)
-
-    let oldBranch = configStore.yuzuConfig.branch
-    await configStore.reloadConfig()
-    await loadHistoryPathList()
-    selectedYuzuPath.value = configStore.yuzuConfig.yuzu_path
-    const newBranch = normalizeYuzuBranch(configStore.yuzuConfig.branch)
-
-    if (normalizeYuzuBranch(oldBranch) !== newBranch) {
-      selectedBranch.value = newBranch
-      await handleSelectedBranchUpdate()
-    } else {
-      selectedBranch.value = newBranch
+    await queueMutation(async () => {
+      const response = await updateYuzuPathAPI(path)
+      if (response.code !== 0) throw new Error(response.msg || '更新路径失败')
+    })
+    if (await configStore.reloadConfig(isCurrent) && isCurrent()) {
+      selectedYuzuPath.value = configStore.yuzuConfig.yuzu_path
+      void loadConfiguredBranch()
+      await loadHistoryPathList()
+      consoleDialogStore.appendConsoleMessage('路径更新成功')
     }
   } catch (error) {
-    consoleDialogStore.appendConsoleMessage(`更新路径失败: ${error}`)
+    if (!isCurrent()) return
+    consoleDialogStore.appendConsoleMessage('更新路径失败: ' + error)
+    if (await configStore.reloadConfig(isCurrent) && isCurrent()) {
+      selectedYuzuPath.value = configStore.yuzuConfig.yuzu_path
+      void loadConfiguredBranch()
+    }
   }
 }
 </script>

@@ -2,15 +2,24 @@
 //!
 //! 提供 Ryujinx 模拟器（mainline/canary/nextendo 分支）的安装、更新、版本检测等功能
 
-use crate::config::{get_config, CONFIG};
+#[cfg(target_os = "windows")]
+use super::emulator_install::is_ryujinx_program;
+#[cfg(not(target_os = "macos"))]
+use super::emulator_install::keep_shared_install_entry;
+use super::emulator_install::{
+    install_root, same_install_root, staging_dir, Replacement, INSTALL_FLOW_LOCK, INSTALL_PATH_LOCK,
+};
+use crate::config::{get_config, Config, RyujinxConfig, CONFIG};
 use crate::error::{AppError, AppResult};
 use crate::models::{ProgressEvent, ProgressStatus, ProgressStep};
 use crate::repositories::ryujinx::{
-    get_all_ryujinx_release_infos, get_ryujinx_release_info_by_version, load_ryujinx_change_log,
+    get_all_ryujinx_release_versions, get_ryujinx_release_info_by_version, load_ryujinx_change_log,
 };
-use crate::services::downloader::{get_download_manager, DownloadOptions};
+use crate::services::downloader::{init_download_manager, DownloadBackend, DownloadOptions};
 use crate::services::installer::{
-    cancelled_step, emit_steps, is_cancelled_error_message, StepKind,
+    cancelled_install_steps, cancelled_step, emit_steps, error_step, is_cancelled_error_message,
+    running_step, success_step, StepKind, STEP_EXTRACT, STEP_FETCH_VERSION, STEP_INSTALL,
+    TITLE_EXTRACT, TITLE_INSTALL,
 };
 #[cfg(target_os = "windows")]
 use crate::services::msvc::check_and_install_msvc;
@@ -186,13 +195,7 @@ fn get_ryujinx_executable_paths(ryujinx_path: &Path) -> Vec<PathBuf> {
             .flatten()
             .filter_map(Result::ok)
             .map(|entry| entry.path())
-            .filter(|path| {
-                path.is_file()
-                    && path.file_name().is_some_and(|file_name| {
-                        let name = file_name.to_string_lossy().to_ascii_lowercase();
-                        name.starts_with("ryujinx") && name.ends_with(".exe")
-                    })
-            })
+            .filter(|path| path.is_file() && path.file_name().is_some_and(is_ryujinx_program))
             .collect()
     }
 }
@@ -205,9 +208,11 @@ fn find_running_ryujinx_executable(ryujinx_path: &Path) -> Option<PathBuf> {
 
 /// 检查安装目录中的 Ryujinx 程序是否仍在运行。
 pub fn is_ryujinx_running() -> bool {
-    let config = get_config();
-    let ryujinx_path = PathBuf::from(&config.ryujinx.path);
-    let running_executable = find_running_ryujinx_executable(&ryujinx_path);
+    is_ryujinx_running_at(&get_config().ryujinx.path)
+}
+
+pub(crate) fn is_ryujinx_running_at(ryujinx_path: &Path) -> bool {
+    let running_executable = find_running_ryujinx_executable(ryujinx_path);
     if let Some(exe_path) = &running_executable {
         info!("检测到正在运行的 Ryujinx: {}", exe_path.display());
     }
@@ -220,11 +225,13 @@ pub fn is_ryujinx_running() -> bool {
 /// - Ryujinx.Ava.exe -> ava
 /// - Ryujinx.exe -> mainline
 pub fn detect_current_branch() -> String {
-    debug!("检测 Ryujinx 当前分支");
     let config = get_config();
-    let ryujinx_path = PathBuf::from(&config.ryujinx.path);
+    detect_branch_at(&config.ryujinx.path, &config.ryujinx.branch)
+}
 
-    if let Some(exe_path) = get_ryujinx_exe_path_internal(&ryujinx_path) {
+fn detect_branch_at(ryujinx_path: &Path, fallback_branch: &str) -> String {
+    debug!("检测 Ryujinx 当前分支");
+    if let Some(exe_path) = get_ryujinx_exe_path_internal(ryujinx_path) {
         if is_nextendo_executable(&exe_path) {
             return "nextendo".to_string();
         }
@@ -243,8 +250,8 @@ pub fn detect_current_branch() -> String {
     }
 
     // 默认返回配置中的分支
-    debug!("使用配置中的分支: {}", config.ryujinx.branch);
-    config.ryujinx.branch.clone()
+    debug!("使用配置中的分支: {}", fallback_branch);
+    fallback_branch.to_string()
 }
 
 /// 安装 Ryujinx
@@ -261,75 +268,45 @@ pub async fn install_ryujinx_by_version<F>(
 where
     F: Fn(ProgressEvent) + Send + Sync + 'static + Clone,
 {
-    info!("开始安装 Ryujinx {} 分支的 {} 版本", branch, target_version);
-
-    let (ryujinx_path, auto_delete) = {
-        let config = get_config();
-        (
-            PathBuf::from(&config.ryujinx.path),
-            config.setting.download.auto_delete_after_install,
-        )
-    };
-
-    // 检查当前版本
-    let current_branch = detect_current_branch();
     let config = get_config();
-    if let Some(ref current_version) = config.ryujinx.version {
-        let same_version = current_version == target_version
-            || (branch == "nextendo"
-                && nextendo_version_tag(current_version) == nextendo_version_tag(target_version));
-        if same_version && (branch == "ldn" || current_branch == branch) {
-            info!("当前已是目标版本，跳过安装");
+    let root = install_root(&config.ryujinx.path);
+    install_ryujinx_at(target_version, branch, config, root, on_event).await
+}
 
-            // 更新步骤状态
-            on_event(ProgressEvent::StepUpdate {
-                step: ProgressStep {
-                    id: "fetch_version".to_string(),
-                    title: format!("当前已是目标版本 {} ({}), 跳过安装", target_version, branch),
-                    status: ProgressStatus::Success,
-                    step_type: "normal".to_string(),
-                    progress: 0.0,
-                    download_speed: "".to_string(),
-                    eta: "".to_string(),
-                    downloaded_size: None,
-                    total_size: None,
-                    error: None,
-                    download_source: None,
-                },
-            });
+fn is_same_ryujinx_version(current: &str, target: &str, branch: &str) -> bool {
+    current == target
+        || (branch == "nextendo" && nextendo_version_tag(current) == nextendo_version_tag(target))
+}
 
-            // 标记其他步骤为取消
-            for step_id in &["download", "extract", "install", "check_env"] {
-                on_event(ProgressEvent::StepUpdate {
-                    step: ProgressStep {
-                        id: step_id.to_string(),
-                        title: match *step_id {
-                            "download" => format!("下载 Ryujinx {}", branch),
-                            "extract" => "解压文件".to_string(),
-                            "install" => "安装文件".to_string(),
-                            "check_env" => "检查运行环境".to_string(),
-                            _ => "".to_string(),
-                        },
-                        status: ProgressStatus::Cancelled,
-                        step_type: if *step_id == "download" {
-                            "download"
-                        } else {
-                            "normal"
-                        }
-                        .to_string(),
-                        progress: 0.0,
-                        download_speed: "".to_string(),
-                        eta: "".to_string(),
-                        downloaded_size: None,
-                        total_size: None,
-                        error: None,
-                        download_source: None,
-                    },
-                });
-            }
-
-            return Ok(());
-        }
+pub(crate) async fn install_ryujinx_at<F>(
+    target_version: &str,
+    branch: &str,
+    config: Config,
+    ryujinx_path: PathBuf,
+    on_event: F,
+) -> AppResult<()>
+where
+    F: Fn(ProgressEvent) + Send + Sync + 'static + Clone,
+{
+    info!("开始安装 Ryujinx {} 分支的 {} 版本", branch, target_version);
+    let _install_guard = INSTALL_FLOW_LOCK.lock().await;
+    let installed = ryujinx_config_for_install(&config.ryujinx, &ryujinx_path);
+    if installed
+        .version
+        .as_deref()
+        .is_some_and(|current| is_same_ryujinx_version(current, target_version, branch))
+        && (branch == "ldn" || detect_branch_at(&ryujinx_path, &installed.branch) == branch)
+    {
+        info!("当前已是目标版本，跳过安装");
+        emit_steps(
+            &on_event,
+            std::iter::once(success_step(
+                STEP_FETCH_VERSION,
+                format!("当前已是目标版本 {} ({}), 跳过安装", target_version, branch),
+            ))
+            .chain(cancelled_install_steps(format!("下载 Ryujinx {}", branch))),
+        );
+        return Ok(());
     }
 
     // 获取版本信息
@@ -389,7 +366,7 @@ where
 
     info!("下载链接：{}", download_url);
 
-    // Forgejo URLs are already converted; Nextendo uses the GitHub download settings.
+    // Forgejo URLs are already resolved. Nextendo has its own direct source.
     let download_source = get_download_source_name(if branch == "nextendo" {
         &download_url
     } else {
@@ -415,7 +392,8 @@ where
     });
 
     // 使用统一下载接口
-    let download_manager = match get_download_manager().await {
+    let backend = DownloadBackend::from(config.setting.download.backend.as_str());
+    let download_manager = match init_download_manager(backend).await {
         Ok(manager) => manager,
         Err(e) => {
             warn!("获取下载管理器失败: {}", e);
@@ -438,7 +416,7 @@ where
         }
     };
     let options = DownloadOptions {
-        use_github_mirror: branch == "nextendo",
+        use_github_mirror: false,
         ..Default::default()
     };
 
@@ -547,304 +525,77 @@ where
         },
     });
 
-    // 解压到临时目录
-    let tmp_dir = std::env::temp_dir().join("ryujinx-install");
-    debug!("准备解压到临时目录: {}", tmp_dir.display());
-    if tmp_dir.exists() {
-        debug!("清理已存在的临时目录");
-        if let Err(e) = std::fs::remove_dir_all(&tmp_dir) {
-            on_event(ProgressEvent::StepUpdate {
-                step: ProgressStep {
-                    id: "extract".to_string(),
-                    title: "解压文件".to_string(),
-                    status: ProgressStatus::Error,
-                    step_type: "normal".to_string(),
-                    progress: 0.0,
-                    download_speed: "".to_string(),
-                    eta: "".to_string(),
-                    downloaded_size: None,
-                    total_size: None,
-                    error: Some(format!("清理临时目录失败: {}", e)),
-                    download_source: None,
-                },
-            });
-            return Err(e.into());
+    let package = package_path.clone();
+    let root = ryujinx_path.clone();
+    let extracted = spawn_blocking_io("extract_ryujinx_package", move || {
+        let staging = staging_dir(&root, ".ryujinx-install-")
+            .map_err(|error| AppError::Extract(format!("创建临时目录失败: {}", error)))?;
+        info!("正在将 Ryujinx 文件解压到 {}", staging.path().display());
+        if let Err(error) = uncompress(&package, staging.path(), false) {
+            warn!("解压失败，删除可能损坏的文件: {}", package.display());
+            let _ = std::fs::remove_file(&package);
+            return Err(AppError::Extract(format!(
+                "{}\n\n已自动删除损坏的文件，请重新尝试下载。",
+                error
+            )));
         }
-    }
-    if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
-        on_event(ProgressEvent::StepUpdate {
-            step: ProgressStep {
-                id: "extract".to_string(),
-                title: "解压文件".to_string(),
-                status: ProgressStatus::Error,
-                step_type: "normal".to_string(),
-                progress: 0.0,
-                download_speed: "".to_string(),
-                eta: "".to_string(),
-                downloaded_size: None,
-                total_size: None,
-                error: Some(format!("创建临时目录失败: {}", e)),
-                download_source: None,
-            },
-        });
-        return Err(e.into());
-    }
 
-    info!("正在将 Ryujinx 文件解压到 {}", tmp_dir.display());
-    debug!(
-        "解压包路径: {}, 大小: {} bytes",
-        package_path.display(),
-        package_path.metadata().map(|m| m.len()).unwrap_or(0)
+        let source = ryujinx_package_source(staging.path())?;
+        Ok((staging, source))
+    })
+    .await;
+
+    let (staging, source) = match extracted {
+        Ok(result) => result,
+        Err(error) => {
+            let message = match &error {
+                AppError::Extract(message) => message.clone(),
+                _ => error.to_string(),
+            };
+            emit_steps(
+                &on_event,
+                [error_step(
+                    STEP_EXTRACT,
+                    TITLE_EXTRACT,
+                    StepKind::Normal,
+                    message,
+                )],
+            );
+            return Err(error);
+        }
+    };
+
+    emit_steps(
+        &on_event,
+        [
+            success_step(STEP_EXTRACT, TITLE_EXTRACT),
+            running_step(STEP_INSTALL, TITLE_INSTALL),
+        ],
     );
-    let package_path_for_extract = package_path.clone();
-    let tmp_dir_for_extract = tmp_dir.clone();
-    if let Err(e) = spawn_blocking_io("extract_ryujinx_package", move || {
-        uncompress(&package_path_for_extract, &tmp_dir_for_extract, false)
+
+    let root = ryujinx_path.clone();
+    let staging = match spawn_blocking_io("install_ryujinx_files", move || {
+        replace_ryujinx_package(&root, &source)?;
+        Ok(staging)
     })
     .await
     {
-        // 解压失败时，删除可能损坏的下载文件
-        warn!("解压失败，删除可能损坏的文件: {}", package_path.display());
-        let _ = std::fs::remove_file(&package_path);
-
-        on_event(ProgressEvent::StepUpdate {
-            step: ProgressStep {
-                id: "extract".to_string(),
-                title: "解压文件".to_string(),
-                status: ProgressStatus::Error,
-                step_type: "normal".to_string(),
-                progress: 0.0,
-                download_speed: "".to_string(),
-                eta: "".to_string(),
-                downloaded_size: None,
-                total_size: None,
-                error: Some(format!("{}\n\n已自动删除损坏的文件，请重新尝试下载。", e)),
-                download_source: None,
-            },
-        });
-        return Err(AppError::Extract(format!(
-            "{}\n\n已自动删除损坏的文件，请重新尝试下载。",
-            e
-        )));
-    }
-
-    on_event(ProgressEvent::StepUpdate {
-        step: ProgressStep {
-            id: "extract".to_string(),
-            title: "解压文件".to_string(),
-            status: ProgressStatus::Success,
-            step_type: "normal".to_string(),
-            progress: 0.0,
-            download_speed: "".to_string(),
-            eta: "".to_string(),
-            downloaded_size: None,
-            total_size: None,
-            error: None,
-            download_source: None,
-        },
-    });
-
-    // 安装
-    on_event(ProgressEvent::StepUpdate {
-        step: ProgressStep {
-            id: "install".to_string(),
-            title: "安装文件".to_string(),
-            status: ProgressStatus::Running,
-            step_type: "normal".to_string(),
-            progress: 0.0,
-            download_speed: "".to_string(),
-            eta: "".to_string(),
-            downloaded_size: None,
-            total_size: None,
-            error: None,
-            download_source: None,
-        },
-    });
-
-    // 清理旧文件并安装
-    debug!("清理旧 Ryujinx 文件");
-    let ryujinx_path_for_cleanup = ryujinx_path.clone();
-    if let Err(e) = spawn_blocking_io("clear_ryujinx_folder", move || {
-        clear_ryujinx_folder(&ryujinx_path_for_cleanup)
-    })
-    .await
-    {
-        on_event(ProgressEvent::StepUpdate {
-            step: ProgressStep {
-                id: "install".to_string(),
-                title: "安装文件".to_string(),
-                status: ProgressStatus::Error,
-                step_type: "normal".to_string(),
-                progress: 0.0,
-                download_speed: "".to_string(),
-                eta: "".to_string(),
-                downloaded_size: None,
-                total_size: None,
-                error: Some(e.to_string()),
-                download_source: None,
-            },
-        });
-        return Err(e);
-    }
-
-    // 复制文件（根据平台不同处理方式）
-    #[cfg(target_os = "macos")]
-    {
-        // macOS: 解压后直接是 Ryujinx.app，查找并复制
-        let mut app_path = None;
-        if let Ok(entries) = std::fs::read_dir(&tmp_dir) {
-            for entry in entries.filter_map(|e| e.ok()) {
-                let path = entry.path();
-                if path.extension().map_or(false, |ext| ext == "app") {
-                    app_path = Some(path);
-                    break;
-                }
-            }
+        Ok(staging) => staging,
+        Err(error) => {
+            emit_steps(
+                &on_event,
+                [error_step(
+                    STEP_INSTALL,
+                    TITLE_INSTALL,
+                    StepKind::Normal,
+                    error.to_string(),
+                )],
+            );
+            return Err(error);
         }
-
-        let source_app =
-            app_path.ok_or_else(|| AppError::Emulator("未找到 Ryujinx.app".to_string()))?;
-        let dest_app = ryujinx_path.join("Ryujinx.app");
-
-        info!(
-            "复制 Ryujinx.app 从: {} 到: {}",
-            source_app.display(),
-            dest_app.display()
-        );
-
-        // 删除旧的 .app（如果存在）
-        if dest_app.exists() {
-            std::fs::remove_dir_all(&dest_app)?;
-        }
-
-        let source_app_for_copy = source_app.clone();
-        let dest_app_for_copy = dest_app.clone();
-        if let Err(e) = spawn_blocking_io("install_ryujinx_app_bundle", move || {
-            copy_dir_all(&source_app_for_copy, &dest_app_for_copy)
-        })
-        .await
-        {
-            on_event(ProgressEvent::StepUpdate {
-                step: ProgressStep {
-                    id: "install".to_string(),
-                    title: "安装文件".to_string(),
-                    status: ProgressStatus::Error,
-                    step_type: "normal".to_string(),
-                    progress: 0.0,
-                    download_speed: "".to_string(),
-                    eta: "".to_string(),
-                    downloaded_size: None,
-                    total_size: None,
-                    error: Some(e.to_string()),
-                    download_source: None,
-                },
-            });
-            return Err(e);
-        }
-
-        if let Err(e) = finalize_macos_app_install(&dest_app, Some("Ryujinx")) {
-            on_event(ProgressEvent::StepUpdate {
-                step: ProgressStep {
-                    id: "install".to_string(),
-                    title: "安装文件".to_string(),
-                    status: ProgressStatus::Error,
-                    step_type: "normal".to_string(),
-                    progress: 0.0,
-                    download_speed: "".to_string(),
-                    eta: "".to_string(),
-                    downloaded_size: None,
-                    total_size: None,
-                    error: Some(e.to_string()),
-                    download_source: None,
-                },
-            });
-            return Err(e);
-        }
-
-        info!("macOS .app 安装后处理完成");
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        // Windows/Linux: 从 publish 目录复制
-        let ryujinx_tmp_dir = tmp_dir.join("publish");
-        info!(
-            "复制 Ryujinx 文件从: {} 到: {}",
-            ryujinx_tmp_dir.display(),
-            ryujinx_path.display()
-        );
-        debug!("检查解压后的 publish 目录: {}", ryujinx_tmp_dir.display());
-
-        let ryujinx_tmp_dir_for_copy = ryujinx_tmp_dir.clone();
-        let ryujinx_path_for_copy = ryujinx_path.clone();
-        if let Err(e) = spawn_blocking_io("install_ryujinx_files", move || {
-            copy_dir_all(&ryujinx_tmp_dir_for_copy, &ryujinx_path_for_copy)
-        })
-        .await
-        {
-            on_event(ProgressEvent::StepUpdate {
-                step: ProgressStep {
-                    id: "install".to_string(),
-                    title: "安装文件".to_string(),
-                    status: ProgressStatus::Error,
-                    step_type: "normal".to_string(),
-                    progress: 0.0,
-                    download_speed: "".to_string(),
-                    eta: "".to_string(),
-                    downloaded_size: None,
-                    total_size: None,
-                    error: Some(e.to_string()),
-                    download_source: None,
-                },
-            });
-            return Err(e);
-        }
-
-        // Linux 特定处理：设置可执行权限
-        #[cfg(target_os = "linux")]
-        {
-            debug!("设置 Linux 可执行文件权限");
-
-            // 设置 Ryujinx 可执行文件权限
-            for exe_name in RYUJINX_EXE_NAMES {
-                let exe_path = ryujinx_path.join(exe_name);
-                if exe_path.exists() {
-                    let chmod_result = Command::new("chmod").args(["+x"]).arg(&exe_path).output();
-
-                    match chmod_result {
-                        Ok(_) => {
-                            debug!("成功设置 {} 可执行权限", exe_name);
-                        }
-                        Err(e) => {
-                            warn!("设置 {} 可执行权限失败: {}", exe_name, e);
-                            // 不中断安装流程
-                        }
-                    }
-                }
-            }
-
-            info!("Linux 可执行文件权限设置完成");
-        }
-    }
-
-    on_event(ProgressEvent::StepUpdate {
-        step: ProgressStep {
-            id: "install".to_string(),
-            title: "安装文件".to_string(),
-            status: ProgressStatus::Success,
-            step_type: "normal".to_string(),
-            progress: 0.0,
-            download_speed: "".to_string(),
-            eta: "".to_string(),
-            downloaded_size: None,
-            total_size: None,
-            error: None,
-            download_source: None,
-        },
-    });
-
-    // 清理临时目录
-    tokio::fs::remove_dir_all(&tmp_dir).await?;
+    };
+    emit_steps(&on_event, [success_step(STEP_INSTALL, TITLE_INSTALL)]);
+    spawn_blocking_io("cleanup_ryujinx_staging", move || Ok(staging.close()?)).await?;
 
     // 检查运行环境
     on_event(ProgressEvent::StepUpdate {
@@ -922,119 +673,132 @@ where
         });
     }
 
-    // 更新配置
-    {
-        let mut cfg = CONFIG.write();
-        cfg.ryujinx.version = Some(target_version.to_string());
-        cfg.ryujinx.branch = branch.to_string();
-        cfg.save()?;
-    }
-
+    save_ryujinx_install_result(&installed, &ryujinx_path, target_version, branch)?;
     info!("Ryujinx {} [{}] 安装成功", branch, target_version);
-
-    // 如果配置了自动删除，删除下载文件
-    if auto_delete {
+    if config.setting.download.auto_delete_after_install {
         let _ = std::fs::remove_file(&package_path);
     }
-
     Ok(())
 }
 
-/// 清理 Ryujinx 文件夹（保留用户数据）
-///
-/// 删除旧的程序文件，但保留用户数据和配置
-///
-/// # 安全说明
-/// - Windows: 只删除 Ryujinx*.exe 可执行文件，不删除整个目录（避免误删其他程序）
-/// - macOS: 只删除 Ryujinx.app，不删除整个目录（避免误删其他应用）
-/// - Linux: 只删除 Ryujinx 可执行文件，不删除整个目录（避免误删其他程序）
-fn clear_ryujinx_folder(ryujinx_path: &Path) -> AppResult<()> {
-    if !ryujinx_path.exists() {
-        std::fs::create_dir_all(ryujinx_path)?;
+fn ryujinx_config_for_install(initial: &RyujinxConfig, root: &Path) -> RyujinxConfig {
+    let _path_guard = INSTALL_PATH_LOCK.lock();
+    let current = CONFIG.read();
+    if same_install_root(root, &current.ryujinx.path) {
+        return current.ryujinx.clone();
+    }
+    drop(current);
+
+    let storage = crate::models::storage::STORAGE.read();
+    storage
+        .ryujinx_at(root)
+        .cloned()
+        .unwrap_or_else(|| initial.clone())
+}
+
+fn save_ryujinx_install_result(
+    initial: &RyujinxConfig,
+    root: &Path,
+    version: &str,
+    branch: &str,
+) -> AppResult<()> {
+    use crate::models::storage::{add_ryujinx_history, STORAGE};
+
+    let _path_guard = INSTALL_PATH_LOCK.lock();
+    let mut config = CONFIG.write();
+    if same_install_root(root, &config.ryujinx.path) {
+        let mut updated = config.clone();
+        updated.ryujinx.version = Some(version.to_string());
+        updated.ryujinx.branch = branch.to_string();
+        updated.save()?;
+        config.ryujinx = updated.ryujinx;
         return Ok(());
     }
+    drop(config);
 
-    if let Some(exe_path) = find_running_ryujinx_executable(ryujinx_path) {
-        return Err(AppError::Process(format!(
-            "Ryujinx 正在运行，请先关闭模拟器后重试: {}",
-            exe_path.display()
-        )));
+    let mut updated = STORAGE
+        .read()
+        .ryujinx_at(root)
+        .cloned()
+        .unwrap_or_else(|| initial.clone());
+    if !same_install_root(root, &updated.path) {
+        updated.path = root.to_path_buf();
     }
+    updated.version = Some(version.to_string());
+    updated.branch = branch.to_string();
+    add_ryujinx_history(updated, true)
+}
 
-    info!("清理 Ryujinx 目录: {}", ryujinx_path.display());
-
+fn ryujinx_package_source(staging: &Path) -> AppResult<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        // macOS: 只删除 Ryujinx.app，不删除整个目录
-        // 这样可以避免误删用户放在同一目录下的其他应用程序
-        let app_path = ryujinx_path.join(RYUJINX_APP_NAME);
-        if app_path.exists() {
-            debug!("删除旧的 Ryujinx.app: {}", app_path.display());
-            std::fs::remove_dir_all(&app_path)?;
-        }
+        let source_app = std::fs::read_dir(staging)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "app"))
+            .ok_or_else(|| AppError::Emulator("未找到 Ryujinx.app".to_string()))?;
+        super::emulator_install::bundle_executable(&source_app, "Ryujinx")?;
+        Ok(source_app)
     }
-
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "macos"))]
     {
-        // Linux: 只删除 Ryujinx 可执行文件，不删除整个目录
-        // 这样可以避免误删用户放在同一目录下的其他程序
-        for exe_name in RYUJINX_EXE_NAMES {
-            let exe_path = ryujinx_path.join(exe_name);
-            if exe_path.exists() {
-                debug!("删除可执行文件: {}", exe_path.display());
-                std::fs::remove_file(&exe_path)?;
+        let publish = staging.join("publish");
+        if !RYUJINX_EXE_NAMES
+            .iter()
+            .map(|name| publish.join(name))
+            .find(|exe| exe.exists())
+            .is_some_and(|exe| super::emulator_install::is_staged_file(staging, &exe))
+        {
+            return Err(AppError::Extract(
+                "安装包 publish 目录中未找到 Ryujinx 可执行文件".to_string(),
+            ));
+        }
+        Ok(publish)
+    }
+}
+
+fn replace_ryujinx_package(root: &Path, source: &Path) -> AppResult<()> {
+    Replacement::run(
+        root,
+        || {
+            if let Some(exe) = find_running_ryujinx_executable(root) {
+                return Err(AppError::Process(format!(
+                    "Ryujinx 正在运行，请先关闭模拟器后重试: {}",
+                    exe.display()
+                )));
             }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        // Windows: 只删除 Ryujinx*.exe 可执行文件，不删除整个目录
-        // 这样可以避免误删用户放在同一目录下的其他程序
-        // 匹配 Ryujinx*.exe 模式
-        if let Ok(entries) = std::fs::read_dir(ryujinx_path) {
-            for entry in entries.filter_map(|e| e.ok()) {
-                let path = entry.path();
-                if path.is_file() {
-                    if let Some(file_name) = path.file_name() {
-                        let name = file_name.to_string_lossy();
-                        // 匹配 Ryujinx*.exe 模式（不区分大小写）
-                        if name.to_lowercase().starts_with("ryujinx")
-                            && name.to_lowercase().ends_with(".exe")
-                        {
-                            debug!("删除可执行文件: {}", path.display());
-                            std::fs::remove_file(&path)?;
-                        }
+            Ok(())
+        },
+        |replacement| {
+            #[cfg(target_os = "macos")]
+            {
+                let destination = root.join(RYUJINX_APP_NAME);
+                replacement.move_bundle(source, &destination)?;
+                finalize_macos_app_install(&destination, Some("Ryujinx"))?;
+                info!("macOS .app 安装后处理完成");
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                for exe in get_ryujinx_executable_paths(root) {
+                    replacement.displace(&exe)?;
+                }
+                replacement
+                    .overlay(source, root, |entry| keep_shared_install_entry(entry, ""))
+                    .map_err(|error| {
+                        AppError::Emulator(format!("Ryujinx 文件复制失败: {}", error))
+                    })?;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                for exe in get_ryujinx_executable_paths(root) {
+                    if let Err(error) = Command::new("chmod").arg("+x").arg(&exe).output() {
+                        warn!("设置 {} 可执行权限失败: {}", exe.display(), error);
                     }
                 }
             }
-        }
-    }
-
-    Ok(())
-}
-
-/// 递归复制目录
-fn copy_dir_all(src: &Path, dst: &Path) -> AppResult<()> {
-    if !dst.exists() {
-        std::fs::create_dir_all(dst)?;
-    }
-
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        let file_name = entry.file_name();
-        let dst_path = dst.join(&file_name);
-
-        if path.is_dir() {
-            copy_dir_all(&path, &dst_path)?;
-        } else {
-            std::fs::copy(&path, &dst_path)
-                .map_err(|e| AppError::Emulator(format!("Ryujinx 文件复制失败: {}", e)))?;
-        }
-    }
-
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 fn find_existing_ryujinx_user_folder(ryujinx_path: &Path) -> Option<PathBuf> {
@@ -1257,15 +1021,12 @@ where
     on_event(ProgressEvent::Started { steps });
 
     // 调用固件服务进行安装（先解压到临时目录）
-    let version_to_install = firmware_version.unwrap_or_else(|| {
-        // 如果没有指定版本，需要获取最新版本
-        "latest"
-    });
-
-    let on_event_clone = on_event.clone();
-    let new_version =
-        crate::services::firmware::install_firmware(version_to_install, &tmp_dir, on_event_clone)
-            .await?;
+    let new_version = crate::services::firmware::install_firmware_version(
+        firmware_version,
+        &tmp_dir,
+        on_event.clone(),
+    )
+    .await?;
 
     // 步骤5: 重组织固件文件（Ryujinx 的特殊格式）
     on_event(ProgressEvent::StepUpdate {
@@ -1399,7 +1160,7 @@ pub fn open_ryujinx_keys_folder() -> AppResult<()> {
 
 /// 更新 Ryujinx 安装路径
 pub fn update_ryujinx_path(new_path: &str) -> AppResult<()> {
-    use crate::models::storage::{add_ryujinx_history, get_storage, STORAGE};
+    use crate::models::storage::{add_ryujinx_history, STORAGE};
 
     let new_path_buf = PathBuf::from(new_path);
 
@@ -1409,6 +1170,7 @@ pub fn update_ryujinx_path(new_path: &str) -> AppResult<()> {
         std::fs::create_dir_all(&new_path_buf)?;
     }
 
+    let _path_guard = INSTALL_PATH_LOCK.lock();
     let config = get_config();
     let old_path = PathBuf::from(&config.ryujinx.path);
 
@@ -1424,14 +1186,8 @@ pub fn update_ryujinx_path(new_path: &str) -> AppResult<()> {
 
     // 从历史记录中获取新路径的配置，如果不存在则使用默认配置
     let new_config = {
-        let storage = get_storage();
-        let new_path_str = new_path_buf
-            .canonicalize()
-            .unwrap_or(new_path_buf.clone())
-            .to_string_lossy()
-            .to_string();
-
-        if let Some(historical_config) = storage.ryujinx_history.get(&new_path_str) {
+        let storage = STORAGE.read();
+        if let Some(historical_config) = storage.ryujinx_at(&new_path_buf) {
             info!("从历史记录中恢复 Ryujinx 配置");
             let mut cfg = historical_config.clone();
             cfg.path = new_path_buf.clone();
@@ -1447,20 +1203,16 @@ pub fn update_ryujinx_path(new_path: &str) -> AppResult<()> {
     // 更新配置
     {
         let mut cfg = CONFIG.write();
-        cfg.ryujinx = new_config.clone();
-        cfg.save()?;
+        let mut updated = cfg.clone();
+        updated.ryujinx = new_config.clone();
+        updated.save()?;
+        cfg.ryujinx = updated.ryujinx;
     }
 
     // 如果新路径不在历史记录中，保存到历史记录
     {
         let storage = STORAGE.read();
-        let new_path_str = new_path_buf
-            .canonicalize()
-            .unwrap_or(new_path_buf.clone())
-            .to_string_lossy()
-            .to_string();
-
-        if !storage.ryujinx_history.contains_key(&new_path_str) {
+        if storage.ryujinx_at(&new_path_buf).is_none() {
             drop(storage); // 释放读锁
             add_ryujinx_history(new_config, true)?;
             info!("已保存新 Ryujinx 配置到历史记录");
@@ -1479,9 +1231,7 @@ pub async fn get_ryujinx_change_logs(branch: &str) -> AppResult<String> {
 
 /// 获取所有 Ryujinx 版本
 pub async fn get_all_ryujinx_versions(branch: &str) -> AppResult<Vec<String>> {
-    let releases = get_all_ryujinx_release_infos(branch).await?;
-    let versions: Vec<String> = releases.iter().map(|r| r.tag_name.clone()).collect();
-    Ok(versions)
+    get_all_ryujinx_release_versions(branch).await
 }
 
 /// macOS: 通过解析 Info.plist 检测版本和分支
@@ -1937,6 +1687,44 @@ pub async fn detect_ryujinx_version() -> AppResult<(Option<String>, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn ryujinx_publish_validation_and_replacement_keep_other_programs_and_user_data() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let exe = RYUJINX_EXE_NAMES[0];
+        let stale = RYUJINX_EXE_NAMES[1];
+        std::fs::write(root.join(exe), "old").unwrap();
+        std::fs::write(root.join(stale), "stale").unwrap();
+        std::fs::write(root.join("eden.exe"), "existing Eden").unwrap();
+        std::fs::create_dir(root.join("portable")).unwrap();
+        std::fs::write(root.join("portable/save"), "existing save").unwrap();
+        let staging = staging_dir(root, ".ryujinx-test-").unwrap();
+        let publish = staging.path().join("publish");
+        std::fs::create_dir(&publish).unwrap();
+        assert!(ryujinx_package_source(staging.path()).is_err());
+        std::fs::create_dir(publish.join(exe)).unwrap();
+        assert!(ryujinx_package_source(staging.path()).is_err());
+        assert_eq!(std::fs::read(root.join(exe)).unwrap(), b"old");
+        std::fs::remove_dir(publish.join(exe)).unwrap();
+
+        std::fs::write(publish.join(exe), "new").unwrap();
+        std::fs::write(publish.join("eden.exe"), "unrelated Eden").unwrap();
+        std::fs::create_dir(publish.join("portable")).unwrap();
+        std::fs::write(publish.join("portable/save"), "different save").unwrap();
+        replace_ryujinx_package(root, &ryujinx_package_source(staging.path()).unwrap()).unwrap();
+        assert_eq!(std::fs::read(root.join(exe)).unwrap(), b"new");
+        assert!(!root.join(stale).exists());
+        assert_eq!(
+            std::fs::read(root.join("eden.exe")).unwrap(),
+            b"existing Eden"
+        );
+        assert_eq!(
+            std::fs::read(root.join("portable/save")).unwrap(),
+            b"existing save"
+        );
+    }
 
     #[test]
     fn test_nextendo_assets_match_platform_and_architecture() {

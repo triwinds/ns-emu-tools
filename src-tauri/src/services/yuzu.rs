@@ -2,22 +2,34 @@
 //!
 //! 提供 Eden/Citron 各发布分支安装、以及历史 Yuzu 安装目录的版本检测等功能
 
-use crate::config::{get_config, CONFIG};
+#[cfg(not(target_os = "macos"))]
+use super::emulator_install::keep_shared_install_entry;
+use super::emulator_install::{
+    install_root, same_install_root, staging_dir, Replacement, INSTALL_FLOW_LOCK, INSTALL_PATH_LOCK,
+};
+use crate::config::{get_config, Config, YuzuConfig, CONFIG};
 use crate::error::{AppError, AppResult};
+use crate::models::release::ReleaseInfo;
 use crate::models::yuzu_branch::{
     is_citron_branch, is_downloadable_yuzu_branch, normalize_downloadable_yuzu_branch,
     normalize_yuzu_branch, yuzu_user_dir_branch, CITRON_NIGHTLY_BRANCH, CITRON_STABLE_BRANCH,
-    DOWNLOAD_AVAILABLE_BRANCHES, EDEN_BRANCH, EDEN_NIGHTLY_BRANCH, LEGACY_CITRON_BRANCH,
-    LEGACY_YUZU_BRANCH, YUZU_EA_BRANCH, YUZU_MAINLINE_BRANCH,
+    EDEN_BRANCH, EDEN_NIGHTLY_BRANCH, LEGACY_CITRON_BRANCH, LEGACY_YUZU_BRANCH, YUZU_EA_BRANCH,
+    YUZU_MAINLINE_BRANCH,
 };
-use crate::models::{ProgressEvent, ProgressStatus, ProgressStep}; // Import models
+use crate::models::{ProgressEvent, ProgressStatus, ProgressStep};
 use crate::repositories::yuzu::{get_latest_change_log, get_yuzu_release_info_by_version};
-use crate::services::downloader::{get_download_manager, DownloadOptions, DownloadProgress};
+use crate::services::downloader::{
+    init_download_manager, DownloadBackend, DownloadOptions, DownloadProgress,
+};
+#[cfg(windows)]
+use crate::services::downloader::{
+    register_transient_download_manager, BytehaulBackend, DownloadManager,
+};
 use crate::services::installer::{
-    cancelled_step, download_progress_step, emit_steps, error_step, is_cancelled_error_message,
-    running_download_step, running_step, success_download_step, success_step, StepKind,
-    STEP_CHECK_ENV, STEP_DOWNLOAD, STEP_EXTRACT, STEP_FETCH_VERSION, STEP_INSTALL, TITLE_CHECK_ENV,
-    TITLE_EXTRACT, TITLE_FETCH_VERSION, TITLE_INSTALL,
+    cancelled_install_steps, cancelled_step, download_progress_step, emit_steps, error_step,
+    is_cancelled_error_message, running_download_step, running_step, success_download_step,
+    success_step, StepKind, STEP_CHECK_ENV, STEP_DOWNLOAD, STEP_EXTRACT, STEP_FETCH_VERSION,
+    STEP_INSTALL, TITLE_CHECK_ENV, TITLE_EXTRACT, TITLE_FETCH_VERSION, TITLE_INSTALL,
 };
 #[cfg(not(target_os = "macos"))]
 use crate::services::msvc::check_and_install_msvc;
@@ -26,13 +38,13 @@ use crate::utils::archive::uncompress;
 #[cfg(target_os = "macos")]
 use crate::utils::{finalize_macos_app_install, get_macos_bundle_executable_path};
 use crate::utils::{is_process_running_at_path, spawn_blocking_io, write_string_atomic};
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 use tracing::{debug, info, warn};
+#[cfg(any(target_os = "macos", test))]
 use uuid::Uuid;
 
 /// 支持的模拟器可执行文件/应用列表
@@ -44,8 +56,6 @@ const DETECT_EXE_LIST: &[&str] = &["yuzu.exe", "eden.exe", "citron.exe", "suzu.e
 
 const EDEN_NAME: &str = "Eden";
 const YUZU_INSTALL_METADATA_FILE: &str = ".ns-emu-tools-install.json";
-
-static INSTALL_FLOW_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct YuzuInstallMetadata {
@@ -180,39 +190,29 @@ fn executable_install_fingerprint(exe_path: &Path) -> AppResult<(String, u64, Op
     ))
 }
 
-fn expected_yuzu_exe_path_for_branch(yuzu_path: &Path, branch: &str) -> PathBuf {
+#[cfg(test)]
+fn write_yuzu_install_metadata(yuzu_path: &Path, version: &str, branch: &str) -> AppResult<()> {
     #[cfg(target_os = "macos")]
-    {
-        get_default_macos_bundle_path(yuzu_path, branch)
-            .join("Contents/MacOS")
-            .join(get_default_macos_executable_name(branch))
-    }
-
+    let exe = get_default_macos_bundle_path(yuzu_path, branch)
+        .join("Contents/MacOS")
+        .join(get_default_macos_executable_name(branch));
     #[cfg(not(target_os = "macos"))]
-    {
-        if get_config().setting.other.rename_yuzu_to_cemu && yuzu_path.join("cemu.exe").exists() {
-            return yuzu_path.join("cemu.exe");
-        }
-
-        let exe_name = match normalize_yuzu_branch(branch) {
-            Some(EDEN_BRANCH | EDEN_NIGHTLY_BRANCH) => "eden.exe",
-            Some(CITRON_STABLE_BRANCH | CITRON_NIGHTLY_BRANCH) => "citron.exe",
-            Some(YUZU_MAINLINE_BRANCH | YUZU_EA_BRANCH | LEGACY_YUZU_BRANCH) => "yuzu.exe",
-            _ => "yuzu.exe",
-        };
-        yuzu_path.join(exe_name)
-    }
+    let exe = yuzu_path.join(yuzu_program_name(branch));
+    record_yuzu_install(yuzu_path, &exe, version, branch)
 }
 
-fn write_yuzu_install_metadata(yuzu_path: &Path, version: &str, branch: &str) -> AppResult<()> {
-    let branch = normalize_yuzu_branch_for_config(branch);
-    let exe_path = expected_yuzu_exe_path_for_branch(yuzu_path, &branch);
+fn record_yuzu_install(
+    yuzu_path: &Path,
+    exe_path: &Path,
+    version: &str,
+    branch: &str,
+) -> AppResult<()> {
     let (executable_name, executable_size, executable_modified_secs) =
-        executable_install_fingerprint(&exe_path)?;
+        executable_install_fingerprint(exe_path)?;
 
     let metadata = YuzuInstallMetadata {
         version: version.to_string(),
-        branch,
+        branch: normalize_yuzu_branch_for_config(branch),
         executable_name,
         executable_size,
         executable_modified_secs,
@@ -501,37 +501,42 @@ where
     F: Fn(DownloadProgress) + Send + 'static,
 {
     let branch = require_downloadable_yuzu_branch(branch)?;
-
-    // 检查分支是否支持
-    if !DOWNLOAD_AVAILABLE_BRANCHES.contains(&branch) {
-        warn!(
-            "不支持的分支: {}, 支持的分支: {:?}",
-            branch, DOWNLOAD_AVAILABLE_BRANCHES
-        );
-        return Err(unsupported_install_branch_error(branch));
-    }
-
     validate_yuzu_install_platform(branch)?;
+    let config = get_config();
+    let backend = DownloadBackend::from(config.setting.download.backend.as_str());
+    let release =
+        fetch_yuzu_release(target_version, branch, get_yuzu_release_info_by_version).await?;
+    download_yuzu_release(&release, branch, backend, on_progress).await
+}
 
-    info!("开始下载 {} 版本: {}", get_emu_name(branch), target_version);
-
-    // 获取版本信息
-    debug!(
-        "获取 {} 版本 {} 的发布信息",
-        get_emu_name(branch),
-        target_version
-    );
-    let release_info = get_yuzu_release_info_by_version(target_version, branch).await?;
-
-    if release_info.tag_name.is_empty() {
-        warn!("未找到 {} 版本: {}", get_emu_name(branch), target_version);
+async fn fetch_yuzu_release<'a, Fut>(
+    version: &'a str,
+    branch: &'a str,
+    fetch: impl FnOnce(&'a str, &'a str) -> Fut,
+) -> AppResult<ReleaseInfo>
+where
+    Fut: std::future::Future<Output = AppResult<ReleaseInfo>>,
+{
+    let release = fetch(version, branch).await?;
+    if release.tag_name.is_empty() {
         return Err(AppError::Emulator(format!(
             "未找到 {} 版本: {}",
             get_emu_name(branch),
-            target_version
+            version
         )));
     }
+    Ok(release)
+}
 
+async fn download_yuzu_release<F>(
+    release_info: &ReleaseInfo,
+    branch: &str,
+    backend: DownloadBackend,
+    on_progress: F,
+) -> AppResult<PathBuf>
+where
+    F: Fn(DownloadProgress) + Send + 'static,
+{
     debug!(
         "找到版本: {}, 资源数量: {}",
         release_info.tag_name,
@@ -539,7 +544,7 @@ where
     );
 
     // 查找下载 URL - 根据平台选择
-    let download_url: Option<String> = select_current_platform_yuzu_asset(&release_info, branch);
+    let download_url: Option<String> = select_current_platform_yuzu_asset(release_info, branch);
 
     let url = download_url.ok_or_else(|| {
         warn!("无法找到合适的下载资源");
@@ -550,13 +555,35 @@ where
 
     // 使用统一下载接口
     debug!("创建下载任务");
-    let download_manager = get_download_manager().await?;
-    let options = DownloadOptions {
-        use_github_mirror: url.contains("github.com"),
-        ..Default::default()
-    };
+    let options = yuzu_download_options(&url, branch, backend);
 
-    // 下载并等待完成
+    #[cfg(windows)]
+    let citron_rust = if is_citron_branch(branch) && backend != DownloadBackend::Aria2 {
+        // A GitHub redirect can leave bytehaul's driver unusable for the next
+        // download. Give each Citron transfer its own driver and cancellation scope.
+        match BytehaulBackend::from_config() {
+            Ok(manager) => Some(std::sync::Arc::new(manager)),
+            Err(error) if backend == DownloadBackend::Auto => {
+                warn!("无法初始化 Citron Rust 下载器，使用自动后端: {}", error);
+                None
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let _registration = citron_rust
+        .as_ref()
+        .map(|manager| register_transient_download_manager(manager.clone()));
+    #[cfg(windows)]
+    let download_manager = match citron_rust {
+        Some(manager) => manager as std::sync::Arc<dyn DownloadManager>,
+        None => init_download_manager(backend).await?,
+    };
+    #[cfg(not(windows))]
+    let download_manager = init_download_manager(backend).await?;
+
     let result = download_manager
         .download_and_wait(&url, options, Box::new(on_progress))
         .await?;
@@ -565,6 +592,23 @@ where
     debug!("下载文件大小：{} 字节", result.size);
 
     Ok(result.path)
+}
+
+fn yuzu_download_options(url: &str, branch: &str, backend: DownloadBackend) -> DownloadOptions {
+    let options = DownloadOptions {
+        use_github_mirror: url.contains("github.com"),
+        ..Default::default()
+    };
+    // Citron's release hosts fail or stall in bytehaul's parallel range path on
+    // Windows. Keep the Rust backend and stream the asset over one connection.
+    if cfg!(windows) && is_citron_branch(branch) && backend != DownloadBackend::Aria2 {
+        return DownloadOptions {
+            split: 1,
+            max_connection_per_server: 1,
+            ..options
+        };
+    }
+    options
 }
 
 /// 解压 Yuzu 安装包
@@ -595,70 +639,65 @@ pub fn unzip_yuzu(package_path: &Path, target_dir: Option<&Path>) -> AppResult<P
     Ok(extract_dir)
 }
 
-async fn validate_yuzu_release_step<F>(
-    target_version: &str,
-    branch: &str,
-    on_event: F,
-) -> AppResult<()>
+async fn validate_yuzu_release_step<'a, F, Fut>(
+    target_version: &'a str,
+    branch: &'a str,
+    on_event: &F,
+    fetch: impl FnOnce(&'a str, &'a str) -> Fut,
+) -> AppResult<ReleaseInfo>
 where
-    F: Fn(ProgressEvent) + Send + Sync + 'static + Clone,
+    F: Fn(ProgressEvent),
+    Fut: std::future::Future<Output = AppResult<ReleaseInfo>>,
 {
     emit_step(
-        &on_event,
+        on_event,
         running_step(STEP_FETCH_VERSION, TITLE_FETCH_VERSION),
     );
+    let release = fetch_yuzu_release(target_version, branch, fetch).await;
+    emit_step(
+        on_event,
+        match &release {
+            Ok(_) => success_step(STEP_FETCH_VERSION, TITLE_FETCH_VERSION),
+            Err(error) => error_step(
+                STEP_FETCH_VERSION,
+                TITLE_FETCH_VERSION,
+                StepKind::Normal,
+                error.to_string(),
+            ),
+        },
+    );
+    release
+}
 
-    match get_yuzu_release_info_by_version(target_version, branch).await {
-        Ok(info) => {
-            if info.tag_name.is_empty() {
-                let error_message =
-                    format!("未找到 {} 版本: {}", get_emu_name(branch), target_version);
-                emit_step(
-                    &on_event,
-                    error_step(
-                        STEP_FETCH_VERSION,
-                        TITLE_FETCH_VERSION,
-                        StepKind::Normal,
-                        error_message.clone(),
-                    ),
-                );
-                return Err(AppError::Emulator(error_message));
-            }
-
-            emit_step(
-                &on_event,
-                success_step(STEP_FETCH_VERSION, TITLE_FETCH_VERSION),
-            );
-            Ok(())
-        }
-        Err(error) => {
-            emit_step(
-                &on_event,
-                error_step(
-                    STEP_FETCH_VERSION,
-                    TITLE_FETCH_VERSION,
-                    StepKind::Normal,
-                    error.to_string(),
-                ),
-            );
-            Err(error)
-        }
-    }
+async fn get_yuzu_install_package<'a, F, Fut>(
+    target_version: &'a str,
+    branch: &'a str,
+    backend: DownloadBackend,
+    on_event: &F,
+    fetch: impl FnOnce(&'a str, &'a str) -> Fut,
+) -> AppResult<PathBuf>
+where
+    F: Fn(ProgressEvent) + Send + Sync + 'static + Clone,
+    Fut: std::future::Future<Output = AppResult<ReleaseInfo>>,
+{
+    let release = validate_yuzu_release_step(target_version, branch, on_event, fetch).await?;
+    download_yuzu_package_step(&release, branch, backend, on_event.clone()).await
 }
 
 fn yuzu_download_source_origin(branch: &str) -> &'static str {
     match normalize_yuzu_branch(branch) {
         Some(EDEN_BRANCH) => "https://git.eden-emu.dev",
         Some(EDEN_NIGHTLY_BRANCH) => "https://nightly.eden-emu.dev",
-        Some(CITRON_STABLE_BRANCH) => "https://github.com/citron-neo/emulator",
+        Some(CITRON_STABLE_BRANCH) => "https://git.mythrax-rs.org",
         Some(CITRON_NIGHTLY_BRANCH) => "https://github.com/citron-neo/CI",
         _ => "https://github.com",
     }
 }
 
 async fn download_yuzu_package_step<F>(
-    target_version: &str,
+    release: &ReleaseInfo,
     branch: &str,
+    backend: DownloadBackend,
     on_event: F,
 ) -> AppResult<PathBuf>
 where
@@ -674,7 +713,7 @@ where
     let on_event_clone = on_event.clone();
     let progress_download_source = download_source.clone();
     let branch_for_progress = branch.to_string();
-    let package_path = match download_yuzu(target_version, branch, move |progress| {
+    let package_path = match download_yuzu_release(release, branch, backend, move |progress| {
         emit_step(
             &on_event_clone,
             download_progress_step(
@@ -726,77 +765,6 @@ where
     Ok(package_path)
 }
 
-#[cfg(target_os = "macos")]
-async fn install_eden_macos_step<F>(
-    package_path: &Path,
-    yuzu_path: &Path,
-    on_event: F,
-) -> AppResult<()>
-where
-    F: Fn(ProgressEvent) + Send + Sync + 'static + Clone,
-{
-    emit_step(&on_event, running_step(STEP_EXTRACT, TITLE_EXTRACT));
-
-    let app_name = get_macos_bundle_spec(EDEN_BRANCH)
-        .map(|(app_name, _)| app_name)
-        .unwrap_or("Eden.app");
-    let package_path_for_extract = package_path.to_path_buf();
-    let yuzu_path_for_extract = yuzu_path.to_path_buf();
-    let installed_app = match spawn_blocking_io("install_eden_app_bundle", move || {
-        if package_path_for_extract
-            .extension()
-            .is_some_and(|ext| ext == "dmg")
-        {
-            crate::utils::archive::extract_dmg(&package_path_for_extract, &yuzu_path_for_extract)
-        } else {
-            crate::utils::archive::extract_and_install_app_from_tar_gz(
-                &package_path_for_extract,
-                &yuzu_path_for_extract,
-                app_name,
-            )
-        }
-    })
-    .await
-    {
-        Ok(installed_app) => installed_app,
-        Err(error) => {
-            emit_step(
-                &on_event,
-                error_step(
-                    STEP_EXTRACT,
-                    TITLE_EXTRACT,
-                    StepKind::Normal,
-                    error.to_string(),
-                ),
-            );
-            return Err(error);
-        }
-    };
-
-    emit_step(&on_event, success_step(STEP_EXTRACT, TITLE_EXTRACT));
-    emit_step(&on_event, running_step(STEP_INSTALL, TITLE_INSTALL));
-
-    let fallback_executable_name = get_macos_bundle_spec(EDEN_BRANCH)
-        .map(|(_, executable_name)| executable_name)
-        .unwrap_or(EDEN_NAME);
-    if let Err(error) = finalize_macos_app_install(&installed_app, Some(fallback_executable_name)) {
-        emit_step(
-            &on_event,
-            error_step(
-                STEP_INSTALL,
-                TITLE_INSTALL,
-                StepKind::Normal,
-                error.to_string(),
-            ),
-        );
-        return Err(error);
-    }
-
-    info!("Eden.app 已安装到: {}", installed_app.display());
-    emit_step(&on_event, success_step(STEP_INSTALL, TITLE_INSTALL));
-    Ok(())
-}
-
 #[cfg(any(target_os = "macos", test))]
 fn normalize_citron_bundle_name(installed_app: &Path) -> AppResult<PathBuf> {
     let bundle_name = installed_app
@@ -828,207 +796,184 @@ fn normalize_citron_bundle_name(installed_app: &Path) -> AppResult<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-async fn install_citron_macos_step<F>(
-    package_path: &Path,
-    yuzu_path: &Path,
-    on_event: F,
-) -> AppResult<()>
-where
-    F: Fn(ProgressEvent) + Send + Sync + 'static + Clone,
-{
-    emit_step(&on_event, running_step(STEP_EXTRACT, TITLE_EXTRACT));
-
-    let package_path_for_extract = package_path.to_path_buf();
-    let yuzu_path_for_extract = yuzu_path.to_path_buf();
-    let installed_app = match spawn_blocking_io("install_citron_dmg", move || {
-        crate::utils::archive::extract_dmg(&package_path_for_extract, &yuzu_path_for_extract)
-    })
-    .await
-    {
-        Ok(installed_app) => installed_app,
-        Err(error) => {
-            emit_step(
-                &on_event,
-                error_step(
-                    STEP_EXTRACT,
-                    TITLE_EXTRACT,
-                    StepKind::Normal,
-                    error.to_string(),
-                ),
-            );
-            return Err(error);
-        }
+fn extract_yuzu_bundle(package: &Path, staging: &Path, branch: &str) -> AppResult<PathBuf> {
+    let (app_name, fallback) = get_macos_bundle_spec(branch).unwrap();
+    let app = if is_citron_branch(branch) || package.extension().is_some_and(|ext| ext == "dmg") {
+        crate::utils::archive::extract_dmg(package, staging)?
+    } else {
+        crate::utils::archive::extract_and_install_app_from_tar_gz(package, staging, app_name)?
     };
-
-    let installed_app = match normalize_citron_bundle_name(&installed_app) {
-        Ok(installed_app) => installed_app,
-        Err(error) => {
-            emit_step(
-                &on_event,
-                error_step(
-                    STEP_EXTRACT,
-                    TITLE_EXTRACT,
-                    StepKind::Normal,
-                    error.to_string(),
-                ),
-            );
-            return Err(error);
-        }
+    let app = if is_citron_branch(branch) {
+        normalize_citron_bundle_name(&app)?
+    } else {
+        app
     };
-
-    emit_step(&on_event, success_step(STEP_EXTRACT, TITLE_EXTRACT));
-    emit_step(&on_event, running_step(STEP_INSTALL, TITLE_INSTALL));
-
-    if let Err(error) = finalize_macos_app_install(&installed_app, Some("Citron")) {
-        emit_step(
-            &on_event,
-            error_step(
-                STEP_INSTALL,
-                TITLE_INSTALL,
-                StepKind::Normal,
-                error.to_string(),
-            ),
-        );
-        return Err(error);
-    }
-
-    info!("Citron.app 已安装到: {}", installed_app.display());
-    emit_step(&on_event, success_step(STEP_INSTALL, TITLE_INSTALL));
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn create_install_staging_dir(yuzu_path: &Path) -> AppResult<PathBuf> {
-    let base_dir = yuzu_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(std::env::temp_dir);
-    let target_name = yuzu_path
+    if app
         .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("eden");
-    let staging_dir = base_dir.join(format!(".{}-install-{}", target_name, Uuid::new_v4()));
-
-    std::fs::create_dir_all(&staging_dir)?;
-    Ok(staging_dir)
+        .is_none_or(|name| !name.eq_ignore_ascii_case(app_name))
+    {
+        return Err(AppError::Extract(format!("安装包缺少 {}", app_name)));
+    }
+    super::emulator_install::bundle_executable(&app, fallback)?;
+    Ok(app)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn cleanup_install_staging_dir(staging_dir: &Path) {
-    if !staging_dir.exists() {
-        return;
-    }
-
-    if let Err(error) = std::fs::remove_dir_all(staging_dir) {
-        warn!(
-            "清理安装暂存目录失败: {} ({})",
-            staging_dir.display(),
-            error
-        );
+fn yuzu_program_name(branch: &str) -> &'static str {
+    match normalize_yuzu_branch(branch) {
+        Some(EDEN_BRANCH | EDEN_NIGHTLY_BRANCH) => "eden.exe",
+        Some(CITRON_STABLE_BRANCH | CITRON_NIGHTLY_BRANCH) => "citron.exe",
+        _ => "yuzu.exe",
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn install_windows_zip_step<F>(
+fn validate_yuzu_staging(staging: &Path, branch: &str) -> AppResult<()> {
+    let program = staging.join(yuzu_program_name(branch));
+    if !super::emulator_install::is_staged_file(staging, &program) {
+        return Err(AppError::Extract(format!(
+            "安装包缺少程序入口: {}",
+            program.display()
+        )));
+    }
+    Ok(())
+}
+
+async fn install_yuzu_package<F>(
     package_path: &Path,
     yuzu_path: &Path,
+    branch: &'static str,
+    #[cfg(not(target_os = "macos"))] rename_to_cemu: bool,
     on_event: F,
-    task_label: &'static str,
-) -> AppResult<()>
+) -> AppResult<PathBuf>
 where
     F: Fn(ProgressEvent) + Send + Sync + 'static + Clone,
 {
     emit_step(&on_event, running_step(STEP_EXTRACT, TITLE_EXTRACT));
-
-    let staging_dir = create_install_staging_dir(yuzu_path).map_err(|error| {
-        let message = format!("创建安装暂存目录失败: {}", error);
-        emit_step(
-            &on_event,
-            error_step(STEP_EXTRACT, TITLE_EXTRACT, StepKind::Normal, message),
-        );
-        AppError::from(error)
-    })?;
-
-    let package_path_for_extract = package_path.to_path_buf();
-    let staging_dir_for_extract = staging_dir.clone();
-    let extract_task_name = if is_citron_branch(task_label) {
-        "extract_citron_package"
-    } else {
-        "extract_eden_package"
-    };
-    if let Err(error) = spawn_blocking_io(extract_task_name, move || {
-        unzip_yuzu(&package_path_for_extract, Some(&staging_dir_for_extract)).map(|_| ())
+    let package = package_path.to_path_buf();
+    let root = yuzu_path.to_path_buf();
+    let extracted = spawn_blocking_io("extract_yuzu_package", move || {
+        let staging = staging_dir(&root, ".yuzu-install-").inspect_err(|error| {
+            warn!("创建安装暂存目录失败: {}", error);
+        })?;
+        #[cfg(target_os = "macos")]
+        let program = extract_yuzu_bundle(&package, staging.path(), branch)?;
+        #[cfg(not(target_os = "macos"))]
+        {
+            unzip_yuzu(&package, Some(staging.path()))?;
+            validate_yuzu_staging(staging.path(), branch)?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let program = ();
+        Ok((staging, program))
     })
-    .await
-    {
-        cleanup_install_staging_dir(&staging_dir);
-        emit_step(
-            &on_event,
-            error_step(
-                STEP_EXTRACT,
-                TITLE_EXTRACT,
-                StepKind::Normal,
-                error.to_string(),
-            ),
-        );
-        return Err(error);
-    }
+    .await;
 
+    let (staging, program) = match extracted {
+        Ok(result) => result,
+        Err(error) => {
+            emit_step(
+                &on_event,
+                error_step(
+                    STEP_EXTRACT,
+                    TITLE_EXTRACT,
+                    StepKind::Normal,
+                    error.to_string(),
+                ),
+            );
+            return Err(error);
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let () = program;
     emit_step(&on_event, success_step(STEP_EXTRACT, TITLE_EXTRACT));
     emit_step(&on_event, running_step(STEP_INSTALL, TITLE_INSTALL));
 
-    let staging_dir_for_install = staging_dir.clone();
-    let yuzu_path_for_install = yuzu_path.to_path_buf();
-    let install_task_name = if is_citron_branch(task_label) {
-        "install_citron_files"
-    } else {
-        "install_eden_files"
-    };
-    if let Err(error) = spawn_blocking_io(install_task_name, move || {
-        copy_back_yuzu_files(&staging_dir_for_install, &yuzu_path_for_install)
+    let root = yuzu_path.to_path_buf();
+    let installed = spawn_blocking_io("install_yuzu_files", move || {
+        #[cfg(not(target_os = "macos"))]
+        let cemu = root.join("cemu.exe");
+        #[cfg(not(target_os = "macos"))]
+        let managed_cemu =
+            rename_to_cemu && detect_yuzu_version_from_install_metadata(&cemu).is_some();
+        let installed = Replacement::run(
+            &root,
+            || {
+                let running = is_target_app_running_at(&root, branch);
+                #[cfg(not(target_os = "macos"))]
+                let running = running || (managed_cemu && is_process_running_at_path(&cemu));
+                if running {
+                    return Err(AppError::Process(format!(
+                        "{} 正在运行，请先关闭模拟器后重试",
+                        get_emu_name(branch)
+                    )));
+                }
+                Ok(())
+            },
+            |replacement| {
+                #[cfg(target_os = "macos")]
+                {
+                    let app = get_default_macos_bundle_path(&root, branch);
+                    replacement.move_bundle(&program, &app)?;
+                    finalize_macos_app_install(
+                        &app,
+                        Some(get_default_macos_executable_name(branch)),
+                    )
+                }
+
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let name = yuzu_program_name(branch);
+                    let exe = root.join(name);
+                    if exe.is_dir() {
+                        return Err(AppError::Emulator(format!(
+                            "无法覆盖目录: {}",
+                            exe.display()
+                        )));
+                    }
+                    replacement.displace(&exe)?;
+                    replacement.overlay(staging.path(), &root, |entry| {
+                        let name_str = entry.to_string_lossy();
+                        let is_source = name_str.starts_with("yuzu-windows-msvc-source-")
+                            && name_str.ends_with(".tar.xz");
+                        !is_source
+                            && keep_shared_install_entry(entry, name)
+                            && !super::emulator_install::is_ryujinx_program(entry)
+                    })?;
+
+                    if rename_to_cemu && (!cemu.exists() || managed_cemu) {
+                        replacement.displace(&cemu)?;
+                        replacement.rename_new_file(&exe, &cemu)?;
+                        info!("正在将 {} 重命名为 cemu.exe", exe.display());
+                        return Ok(cemu.clone());
+                    }
+                    Ok(exe)
+                }
+            },
+        )?;
+        staging.close()?;
+        Ok(installed)
     })
-    .await
-    {
-        cleanup_install_staging_dir(&staging_dir);
-        emit_step(
-            &on_event,
-            error_step(
-                STEP_INSTALL,
-                TITLE_INSTALL,
-                StepKind::Normal,
-                error.to_string(),
-            ),
-        );
-        return Err(error);
+    .await;
+
+    match installed {
+        Ok(exe) => {
+            emit_step(&on_event, success_step(STEP_INSTALL, TITLE_INSTALL));
+            Ok(exe)
+        }
+        Err(error) => {
+            emit_step(
+                &on_event,
+                error_step(
+                    STEP_INSTALL,
+                    TITLE_INSTALL,
+                    StepKind::Normal,
+                    error.to_string(),
+                ),
+            );
+            Err(error)
+        }
     }
-
-    emit_step(&on_event, success_step(STEP_INSTALL, TITLE_INSTALL));
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn install_eden_windows_step<F>(
-    package_path: &Path,
-    yuzu_path: &Path,
-    on_event: F,
-) -> AppResult<()>
-where
-    F: Fn(ProgressEvent) + Send + Sync + 'static + Clone,
-{
-    install_windows_zip_step(package_path, yuzu_path, on_event, EDEN_BRANCH).await
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn install_citron_windows_step<F>(
-    package_path: &Path,
-    yuzu_path: &Path,
-    on_event: F,
-    branch: &'static str,
-) -> AppResult<()>
-where
-    F: Fn(ProgressEvent) + Send + Sync + 'static + Clone,
-{
-    install_windows_zip_step(package_path, yuzu_path, on_event, branch).await
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1056,57 +1001,17 @@ where
     Ok(())
 }
 
-/// 安装 Eden 模拟器
-///
-/// # 参数
-/// * `target_version` - 目标版本
-/// * `on_event` - 事件回调
+/// 安装 Eden 模拟器。
 pub async fn install_eden<F>(target_version: &str, on_event: F) -> AppResult<()>
 where
     F: Fn(ProgressEvent) + Send + Sync + 'static + Clone,
 {
-    install_eden_for_branch(target_version, EDEN_BRANCH, on_event).await
-}
-
-async fn install_eden_for_branch<F>(
-    target_version: &str,
-    branch: &str,
-    on_event: F,
-) -> AppResult<()>
-where
-    F: Fn(ProgressEvent) + Send + Sync + 'static + Clone,
-{
-    info!("开始安装 {} 版本: {}", get_emu_name(branch), target_version);
-
-    let (yuzu_path, auto_delete) = {
-        let config = get_config();
-        (
-            PathBuf::from(&config.yuzu.yuzu_path),
-            config.setting.download.auto_delete_after_install,
-        )
-    };
-
-    validate_yuzu_release_step(target_version, branch, on_event.clone()).await?;
-    let package_path = download_yuzu_package_step(target_version, branch, on_event.clone()).await?;
-
-    #[cfg(target_os = "macos")]
-    install_eden_macos_step(&package_path, &yuzu_path, on_event.clone()).await?;
-
-    #[cfg(not(target_os = "macos"))]
-    install_eden_windows_step(&package_path, &yuzu_path, on_event.clone()).await?;
-
-    #[cfg(target_os = "macos")]
-    emit_step(&on_event, success_step(STEP_CHECK_ENV, TITLE_CHECK_ENV));
-
-    #[cfg(not(target_os = "macos"))]
-    run_windows_runtime_check_step(on_event.clone()).await?;
-
-    // 如果配置了自动删除，删除下载文件
-    if auto_delete {
-        let _ = std::fs::remove_file(&package_path);
-    }
-
-    Ok(())
+    let config = get_config();
+    let root = install_root(&config.yuzu.yuzu_path);
+    let _install_guard = INSTALL_FLOW_LOCK.lock().await;
+    download_and_install_yuzu(target_version, EDEN_BRANCH, &root, &config, false, on_event)
+        .await
+        .map(|_| ())
 }
 
 pub async fn install_citron<F>(target_version: &str, branch: &str, on_event: F) -> AppResult<()>
@@ -1118,26 +1023,49 @@ where
         return Err(unsupported_install_branch_error(branch));
     }
 
-    info!("开始安装 {} 版本: {}", get_emu_name(branch), target_version);
+    let config = get_config();
+    let root = install_root(&config.yuzu.yuzu_path);
+    let _install_guard = INSTALL_FLOW_LOCK.lock().await;
+    download_and_install_yuzu(target_version, branch, &root, &config, false, on_event)
+        .await
+        .map(|_| ())
+}
 
-    validate_yuzu_install_platform(branch)?;
-
-    let (yuzu_path, auto_delete) = {
-        let config = get_config();
-        (
-            PathBuf::from(&config.yuzu.yuzu_path),
-            config.setting.download.auto_delete_after_install,
-        )
-    };
-
-    validate_yuzu_release_step(target_version, branch, on_event.clone()).await?;
-    let package_path = download_yuzu_package_step(target_version, branch, on_event.clone()).await?;
-
+async fn download_and_install_yuzu<F>(
+    target_version: &str,
+    branch: &'static str,
+    yuzu_path: &Path,
+    config: &Config,
+    rename_to_cemu: bool,
+    on_event: F,
+) -> AppResult<PathBuf>
+where
+    F: Fn(ProgressEvent) + Send + Sync + 'static + Clone,
+{
     #[cfg(target_os = "macos")]
-    install_citron_macos_step(&package_path, &yuzu_path, on_event.clone()).await?;
+    let _ = rename_to_cemu;
 
-    #[cfg(not(target_os = "macos"))]
-    install_citron_windows_step(&package_path, &yuzu_path, on_event.clone(), branch).await?;
+    info!("开始安装 {} 版本: {}", get_emu_name(branch), target_version);
+    validate_yuzu_install_platform(branch)?;
+    let backend = DownloadBackend::from(config.setting.download.backend.as_str());
+    let package_path = get_yuzu_install_package(
+        target_version,
+        branch,
+        backend,
+        &on_event,
+        get_yuzu_release_info_by_version,
+    )
+    .await?;
+
+    let executable = install_yuzu_package(
+        &package_path,
+        yuzu_path,
+        branch,
+        #[cfg(not(target_os = "macos"))]
+        rename_to_cemu,
+        on_event.clone(),
+    )
+    .await?;
 
     #[cfg(target_os = "macos")]
     emit_step(&on_event, success_step(STEP_CHECK_ENV, TITLE_CHECK_ENV));
@@ -1145,137 +1073,69 @@ where
     #[cfg(not(target_os = "macos"))]
     run_windows_runtime_check_step(on_event.clone()).await?;
 
-    if auto_delete {
+    if config.setting.download.auto_delete_after_install {
         let _ = std::fs::remove_file(&package_path);
     }
 
-    Ok(())
+    Ok(executable)
 }
 
-/// 复制 Yuzu 文件到目标目录
-///
-/// # 参数
-/// * `tmp_dir` - 临时解压目录
-/// * `yuzu_path` - Yuzu 安装目录
-#[cfg(not(target_os = "macos"))]
-fn copy_back_yuzu_files(tmp_dir: &Path, yuzu_path: &Path) -> AppResult<()> {
-    info!("正在将 Yuzu 文件复制到 {}", yuzu_path.display());
-
-    // 删除无用的源码包
-    for entry in std::fs::read_dir(tmp_dir)? {
-        let entry = entry?;
-        let filename = entry.file_name();
-        let filename_str = filename.to_string_lossy();
-        if filename_str.starts_with("yuzu-windows-msvc-source-")
-            && filename_str.ends_with(".tar.xz")
-        {
-            let _ = std::fs::remove_file(entry.path());
-            debug!("删除无用文件: {}", filename_str);
-        }
-    }
-
-    // 确保目标目录存在
-    std::fs::create_dir_all(yuzu_path)?;
-
-    // 复制文件
-    copy_dir_all(tmp_dir, yuzu_path)?;
-
-    // 清理临时目录
-    std::fs::remove_dir_all(tmp_dir)?;
-
-    info!("文件复制完成");
-    Ok(())
-}
-
-/// 递归复制目录
-#[cfg(not(target_os = "macos"))]
-fn copy_dir_all(src: &Path, dst: &Path) -> AppResult<()> {
-    if !dst.exists() {
-        std::fs::create_dir_all(dst)?;
-    }
-
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        let file_name = entry.file_name();
-        let dst_path = dst.join(&file_name);
-
-        if path.is_dir() {
-            copy_dir_all(&path, &dst_path)?;
-        } else {
-            std::fs::copy(&path, &dst_path)?;
-        }
-    }
-
-    Ok(())
-}
-
-/// 删除所有旧的模拟器可执行文件
-/// 删除旧的模拟器（仅删除当前分支对应的）
+/// 删除旧的模拟器（仅删除当前分支对应的）。
 pub fn remove_target_app(branch: &str) -> AppResult<()> {
-    info!("正在删除旧的 {} 应用", branch);
-
-    let config = get_config();
-    let yuzu_path = PathBuf::from(&config.yuzu.yuzu_path);
+    let root = get_config().yuzu.yuzu_path;
 
     #[cfg(target_os = "macos")]
     {
         let Some((app_name, _)) = get_macos_bundle_spec(branch) else {
             return Ok(());
         };
-        let app_path = yuzu_path.join(app_name);
-        if app_path.exists() {
-            info!("删除旧应用: {}", app_path.display());
-            std::fs::remove_dir_all(&app_path)?;
+        let app = root.join(app_name);
+        if app.exists() {
+            std::fs::remove_dir_all(app)?;
         }
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        let exe_name = match normalize_yuzu_branch(branch) {
-            Some(EDEN_BRANCH | EDEN_NIGHTLY_BRANCH) => "eden.exe",
-            Some(CITRON_STABLE_BRANCH | CITRON_NIGHTLY_BRANCH) => "citron.exe",
-            _ => return Ok(()),
+        let Some(branch) = normalize_downloadable_yuzu_branch(branch) else {
+            return Ok(());
         };
-        let exe_path = yuzu_path.join(exe_name);
-        if exe_path.exists() {
-            info!("删除旧可执行文件: {}", exe_path.display());
-            std::fs::remove_file(&exe_path)?;
+        let exe = root.join(yuzu_program_name(branch));
+        if exe.exists() {
+            std::fs::remove_file(exe)?;
         }
     }
-
     Ok(())
-}
-
-fn target_app_executable_path(branch: &str) -> Option<PathBuf> {
-    let config = get_config();
-    let yuzu_path = PathBuf::from(&config.yuzu.yuzu_path);
-
-    #[cfg(target_os = "macos")]
-    {
-        get_macos_bundle_spec(branch).map(|_| expected_yuzu_exe_path_for_branch(&yuzu_path, branch))
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let exe_name = match normalize_yuzu_branch(branch) {
-            Some(EDEN_BRANCH | EDEN_NIGHTLY_BRANCH) => "eden.exe",
-            Some(CITRON_STABLE_BRANCH | CITRON_NIGHTLY_BRANCH) => "citron.exe",
-            _ => return None,
-        };
-        Some(yuzu_path.join(exe_name))
-    }
 }
 
 /// 检查当前分支将被替换的模拟器程序是否仍在运行。
 pub fn is_target_app_running(branch: &str) -> bool {
-    target_app_executable_path(branch).is_some_and(|exe_path| {
-        let is_running = is_process_running_at_path(&exe_path);
-        if is_running {
-            info!("检测到正在运行的模拟器: {}", exe_path.display());
-        }
-        is_running
-    })
+    is_target_app_running_at(&get_config().yuzu.yuzu_path, branch)
+}
+
+pub(crate) fn is_target_app_running_at(yuzu_path: &Path, branch: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    let exe = {
+        let Some((app_name, fallback)) = get_macos_bundle_spec(branch) else {
+            return false;
+        };
+        let app = yuzu_path.join(app_name);
+        get_macos_bundle_executable_path(&app, Some(fallback))
+            .unwrap_or_else(|_| app.join("Contents/MacOS").join(fallback))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let exe = {
+        let Some(branch) = normalize_downloadable_yuzu_branch(branch) else {
+            return false;
+        };
+        yuzu_path.join(yuzu_program_name(branch))
+    };
+
+    let running = is_process_running_at_path(&exe);
+    if running {
+        info!("检测到正在运行的模拟器: {}", exe.display());
+    }
+    running
 }
 
 /// 删除所有模拟器可执行文件（已废弃，使用 remove_target_app 代替）
@@ -1321,189 +1181,110 @@ pub async fn install_yuzu<F>(target_version: &str, branch: &str, on_event: F) ->
 where
     F: Fn(ProgressEvent) + Send + Sync + 'static + Clone,
 {
+    let config = get_config();
+    let root = install_root(&config.yuzu.yuzu_path);
+    install_yuzu_at(target_version, branch, config, root, on_event).await
+}
+
+pub(crate) async fn install_yuzu_at<F>(
+    target_version: &str,
+    branch: &str,
+    config: Config,
+    yuzu_path: PathBuf,
+    on_event: F,
+) -> AppResult<()>
+where
+    F: Fn(ProgressEvent) + Send + Sync + 'static + Clone,
+{
     let branch = require_downloadable_yuzu_branch(branch)?;
-
-    info!(
-        "安装 {} 版本: {}, 分支: {}",
-        get_emu_name(branch),
-        target_version,
-        branch
-    );
-
-    // 检查当前版本 (在异步调用之前获取所有需要的配置值)
-    let (current_version, yuzu_path, _auto_delete) = {
-        let config = get_config();
-        (
-            config.yuzu.yuzu_version.clone(),
-            PathBuf::from(&config.yuzu.yuzu_path),
-            config.setting.download.auto_delete_after_install,
-        )
-    };
-
-    if let Some(ref cv) = current_version {
-        let current_branch = {
-            let config = get_config();
-            normalize_yuzu_branch(&config.yuzu.branch)
-                .unwrap_or(config.yuzu.branch.as_str())
-                .to_string()
-        };
-        if cv == target_version && current_branch == branch {
-            warn!("当前已是目标版本，跳过安装");
-            // 更新第一个步骤，告知用户跳过原因
-            on_event(ProgressEvent::StepUpdate {
-                step: ProgressStep {
-                    id: "fetch_version".to_string(),
-                    title: format!(
-                        "当前已是目标版本 {} ({}),跳过安装",
-                        target_version,
-                        get_emu_name(branch)
-                    ),
-                    status: ProgressStatus::Success,
-                    step_type: "normal".to_string(),
-                    progress: 0.0,
-                    download_speed: "".to_string(),
-                    eta: "".to_string(),
-                    downloaded_size: None,
-                    total_size: None,
-                    error: None,
-                    download_source: None,
-                },
-            });
-            // 将其他步骤标记为取消
-            on_event(ProgressEvent::StepUpdate {
-                step: ProgressStep {
-                    id: "download".to_string(),
-                    title: format!("下载 {}", get_emu_name(branch)),
-                    status: ProgressStatus::Cancelled,
-                    step_type: "download".to_string(),
-                    progress: 0.0,
-                    download_speed: "".to_string(),
-                    eta: "".to_string(),
-                    downloaded_size: None,
-                    total_size: None,
-                    error: None,
-                    download_source: None,
-                },
-            });
-            on_event(ProgressEvent::StepUpdate {
-                step: ProgressStep {
-                    id: "extract".to_string(),
-                    title: "解压文件".to_string(),
-                    status: ProgressStatus::Cancelled,
-                    step_type: "normal".to_string(),
-                    progress: 0.0,
-                    download_speed: "".to_string(),
-                    eta: "".to_string(),
-                    downloaded_size: None,
-                    total_size: None,
-                    error: None,
-                    download_source: None,
-                },
-            });
-            on_event(ProgressEvent::StepUpdate {
-                step: ProgressStep {
-                    id: "install".to_string(),
-                    title: "安装文件".to_string(),
-                    status: ProgressStatus::Cancelled,
-                    step_type: "normal".to_string(),
-                    progress: 0.0,
-                    download_speed: "".to_string(),
-                    eta: "".to_string(),
-                    downloaded_size: None,
-                    total_size: None,
-                    error: None,
-                    download_source: None,
-                },
-            });
-            on_event(ProgressEvent::StepUpdate {
-                step: ProgressStep {
-                    id: "check_env".to_string(),
-                    title: "检查运行环境".to_string(),
-                    status: ProgressStatus::Cancelled,
-                    step_type: "normal".to_string(),
-                    progress: 0.0,
-                    download_speed: "".to_string(),
-                    eta: "".to_string(),
-                    downloaded_size: None,
-                    total_size: None,
-                    error: None,
-                    download_source: None,
-                },
-            });
-            return Ok(());
-        }
-    }
-
     let _install_guard = INSTALL_FLOW_LOCK.lock().await;
-
-    validate_yuzu_install_platform(branch)?;
-
-    if is_target_app_running(branch) {
-        return Err(AppError::Process(format!(
-            "{} 正在运行，请先关闭模拟器后重试",
-            get_emu_name(branch)
-        )));
+    let installed = yuzu_config_for_install(&config.yuzu, &yuzu_path);
+    let current_branch = normalize_yuzu_branch(&installed.branch).unwrap_or(&installed.branch);
+    if installed.yuzu_version.as_deref() == Some(target_version) && current_branch == branch {
+        warn!("当前已是目标版本，跳过安装");
+        emit_step(
+            &on_event,
+            success_step(
+                STEP_FETCH_VERSION,
+                format!(
+                    "当前已是目标版本 {} ({}),跳过安装",
+                    target_version,
+                    get_emu_name(branch)
+                ),
+            ),
+        );
+        emit_steps(
+            &on_event,
+            cancelled_install_steps(emulator_download_title(branch)),
+        );
+        return Ok(());
     }
 
-    // 删除旧的可执行文件/应用（只删除当前分支的）
-    spawn_blocking_io("remove_target_yuzu_app", {
-        let branch = branch.to_string();
-        move || remove_target_app(&branch)
-    })
+    let executable = download_and_install_yuzu(
+        target_version,
+        branch,
+        &yuzu_path,
+        &config,
+        config.setting.other.rename_yuzu_to_cemu,
+        on_event,
+    )
     .await?;
 
-    // 根据分支安装
-    match branch {
-        EDEN_BRANCH => install_eden(target_version, on_event).await?,
-        EDEN_NIGHTLY_BRANCH => install_eden_for_branch(target_version, branch, on_event).await?,
-        CITRON_STABLE_BRANCH | CITRON_NIGHTLY_BRANCH => {
-            install_citron(target_version, branch, on_event).await?
-        }
-        _ => return Err(unsupported_install_branch_error(branch)),
-    }
-
-    // 确保安装目录存在
-    let yuzu_path_for_prepare = yuzu_path.clone();
-    spawn_blocking_io("prepare_yuzu_install_dir", move || {
-        std::fs::create_dir_all(&yuzu_path_for_prepare)?;
-        Ok(())
-    })
-    .await?;
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let rename_to_cemu = get_config().setting.other.rename_yuzu_to_cemu;
-
-        // 如果需要重命名为 cemu
-        if rename_to_cemu {
-            let exe_path = get_yuzu_exe_path();
-            if exe_path.exists() {
-                let cemu_path = yuzu_path.join("cemu.exe");
-                let exe_path_for_log = exe_path.display().to_string();
-                spawn_blocking_io("rename_yuzu_to_cemu", move || {
-                    std::fs::rename(&exe_path, &cemu_path)?;
-                    Ok(())
-                })
-                .await?;
-                info!("正在将 {} 重命名为 cemu.exe", exe_path_for_log);
-            }
-        }
-    }
-
-    // 更新配置
-    {
-        let mut cfg = CONFIG.write();
-        cfg.yuzu.yuzu_version = Some(target_version.to_string());
-        cfg.yuzu.branch = branch.to_string();
-        cfg.save()?;
-    }
-
-    if let Err(error) = write_yuzu_install_metadata(&yuzu_path, target_version, branch) {
+    // The fingerprint belongs to the new program even if saving config fails.
+    if let Err(error) = record_yuzu_install(&yuzu_path, &executable, target_version, branch) {
         warn!("保存模拟器安装元数据失败: {}", error);
     }
-
+    save_yuzu_install_result(&installed, &yuzu_path, target_version, branch)?;
     info!("{} [{}] 安装成功", get_emu_name(branch), target_version);
     Ok(())
+}
+
+fn yuzu_config_for_install(initial: &YuzuConfig, root: &Path) -> YuzuConfig {
+    let _path_guard = INSTALL_PATH_LOCK.lock();
+    let current = CONFIG.read();
+    if same_install_root(root, &current.yuzu.yuzu_path) {
+        return current.yuzu.clone();
+    }
+    drop(current);
+
+    let storage = crate::models::storage::STORAGE.read();
+    storage
+        .yuzu_at(root)
+        .cloned()
+        .unwrap_or_else(|| initial.clone())
+}
+
+fn save_yuzu_install_result(
+    initial: &YuzuConfig,
+    root: &Path,
+    version: &str,
+    branch: &str,
+) -> AppResult<()> {
+    use crate::models::storage::{add_yuzu_history, STORAGE};
+
+    let _path_guard = INSTALL_PATH_LOCK.lock();
+    let mut config = CONFIG.write();
+    if same_install_root(root, &config.yuzu.yuzu_path) {
+        let mut updated = config.clone();
+        updated.yuzu.yuzu_version = Some(version.to_string());
+        updated.yuzu.branch = branch.to_string();
+        updated.save()?;
+        config.yuzu = updated.yuzu;
+        return Ok(());
+    }
+    drop(config);
+
+    let mut updated = STORAGE
+        .read()
+        .yuzu_at(root)
+        .cloned()
+        .unwrap_or_else(|| initial.clone());
+    if !same_install_root(root, &updated.yuzu_path) {
+        updated.yuzu_path = root.to_path_buf();
+    }
+    updated.yuzu_version = Some(version.to_string());
+    updated.branch = branch.to_string();
+    add_yuzu_history(updated, true)
 }
 
 /// 获取 Yuzu 可执行文件路径
@@ -2387,7 +2168,7 @@ pub fn get_yuzu_load_path() -> PathBuf {
 
 /// 更新 Yuzu 安装路径
 pub fn update_yuzu_path(new_yuzu_path: &str) -> AppResult<()> {
-    use crate::models::storage::{add_yuzu_history, get_storage, STORAGE};
+    use crate::models::storage::{add_yuzu_history, STORAGE};
 
     let new_path = PathBuf::from(new_yuzu_path);
 
@@ -2397,6 +2178,7 @@ pub fn update_yuzu_path(new_yuzu_path: &str) -> AppResult<()> {
         std::fs::create_dir_all(&new_path)?;
     }
 
+    let _path_guard = INSTALL_PATH_LOCK.lock();
     let config = get_config();
     let old_path = PathBuf::from(&config.yuzu.yuzu_path);
 
@@ -2412,14 +2194,8 @@ pub fn update_yuzu_path(new_yuzu_path: &str) -> AppResult<()> {
 
     // 从历史记录中获取新路径的配置，如果不存在则使用当前配置
     let new_config = {
-        let storage = get_storage();
-        let new_path_str = new_path
-            .canonicalize()
-            .unwrap_or(new_path.clone())
-            .to_string_lossy()
-            .to_string();
-
-        if let Some(historical_config) = storage.yuzu_history.get(&new_path_str) {
+        let storage = STORAGE.read();
+        if let Some(historical_config) = storage.yuzu_at(&new_path) {
             info!("从历史记录中恢复 Yuzu 配置");
             let mut cfg = historical_config.clone();
             cfg.yuzu_path = new_path.clone();
@@ -2435,20 +2211,16 @@ pub fn update_yuzu_path(new_yuzu_path: &str) -> AppResult<()> {
     // 更新配置
     {
         let mut cfg = CONFIG.write();
-        cfg.yuzu = new_config.clone();
-        cfg.save()?;
+        let mut updated = cfg.clone();
+        updated.yuzu = new_config.clone();
+        updated.save()?;
+        cfg.yuzu = updated.yuzu;
     }
 
     // 如果新路径不在历史记录中，保存到历史记录
     {
         let storage = STORAGE.read();
-        let new_path_str = new_path
-            .canonicalize()
-            .unwrap_or(new_path.clone())
-            .to_string_lossy()
-            .to_string();
-
-        if !storage.yuzu_history.contains_key(&new_path_str) {
+        if storage.yuzu_at(&new_path).is_none() {
             drop(storage); // 释放读锁
             add_yuzu_history(new_config, true)?;
             info!("已保存新 Yuzu 配置到历史记录");
@@ -2568,14 +2340,8 @@ where
     on_event(ProgressEvent::Started { steps });
 
     // 调用固件服务进行安装
-    let version_to_install = firmware_version.unwrap_or_else(|| {
-        // 如果没有指定版本，需要获取最新版本
-        // 这里可以从 firmware_infos 中获取第一个版本
-        "latest"
-    });
-
-    let new_version = crate::services::firmware::install_firmware(
-        version_to_install,
+    let new_version = crate::services::firmware::install_firmware_version(
+        firmware_version,
         &firmware_path,
         on_event.clone(),
     )
@@ -2595,6 +2361,229 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn citron_rust_download_uses_one_connection_and_respects_the_release_host() {
+        for (branch, url, uses_mirror) in [
+            (
+                CITRON_STABLE_BRANCH,
+                "https://git.mythrax-rs.org/package.zip",
+                false,
+            ),
+            (
+                CITRON_NIGHTLY_BRANCH,
+                "https://github.com/citron-neo/CI/package.zip",
+                true,
+            ),
+        ] {
+            for backend in [
+                DownloadBackend::Auto,
+                DownloadBackend::Rust,
+                DownloadBackend::Bytehaul,
+            ] {
+                let options =
+                    yuzu_download_options(url, branch, backend).apply_adaptive_parallelism(false);
+                assert_eq!((options.split, options.max_connection_per_server), (1, 1));
+                assert_eq!(options.use_github_mirror, uses_mirror);
+            }
+            let options = yuzu_download_options(url, branch, DownloadBackend::Aria2);
+            assert_eq!(options.split, DownloadOptions::default().split);
+        }
+        let options = yuzu_download_options(
+            "https://git.eden-emu.dev/package.zip",
+            EDEN_BRANCH,
+            DownloadBackend::Rust,
+        );
+        assert_eq!(options.split, DownloadOptions::default().split);
+    }
+
+    #[tokio::test]
+    async fn installation_fetches_release_once_and_keeps_fetch_and_download_errors_distinct() {
+        for branch in [
+            EDEN_BRANCH,
+            EDEN_NIGHTLY_BRANCH,
+            CITRON_STABLE_BRANCH,
+            CITRON_NIGHTLY_BRANCH,
+        ] {
+            for (tag, expected_step, count) in
+                [("", STEP_FETCH_VERSION, 2), ("0237a9b", STEP_DOWNLOAD, 4)]
+            {
+                let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let recorded = events.clone();
+                let on_event = move |event| recorded.lock().unwrap().push(event);
+                let calls = std::cell::Cell::new(0);
+                let result = get_yuzu_install_package(
+                    "0237a9b",
+                    branch,
+                    DownloadBackend::Rust,
+                    &on_event,
+                    |requested_version, requested_branch| {
+                        calls.set(calls.get() + 1);
+                        assert_eq!(requested_version, "0237a9b");
+                        assert_eq!(requested_branch, branch);
+                        std::future::ready(Ok(serde_json::from_value(serde_json::json!({
+                            "name": "fixture",
+                            "tag_name": tag,
+                        }))
+                        .unwrap()))
+                    },
+                )
+                .await;
+                assert!(result.is_err());
+                assert_eq!(calls.get(), 1);
+                let events = events.lock().unwrap();
+                assert_eq!(events.len(), count);
+                assert!(
+                    matches!(events.last().unwrap(), ProgressEvent::StepUpdate { step }
+                    if step.id == expected_step && step.status == ProgressStatus::Error)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn install_result_follows_the_original_directory_across_path_switches() {
+        const FIXTURE: &str = "NS_EMU_INSTALL_PATH_TEST_FIXTURE";
+        const TEST: &str = "services::yuzu::tests::install_result_follows_the_original_directory_across_path_switches";
+        if let Some(fixture) = std::env::var_os(FIXTURE) {
+            let fixture = PathBuf::from(fixture);
+            let first = fixture.join("first");
+            let second = fixture.join("second");
+            let config_file = fixture.join("config.json");
+            std::fs::create_dir(&first).unwrap();
+            let initial = {
+                let mut config = CONFIG.write();
+                config.yuzu.yuzu_path = first.clone();
+                config.yuzu.branch = EDEN_BRANCH.to_string();
+                config.yuzu.yuzu_version = Some("old".to_string());
+                config.yuzu.yuzu_firmware = Some("firmware".to_string());
+                config.save().unwrap();
+                config.yuzu.clone()
+            };
+            let captured = install_root(&first);
+
+            update_yuzu_path(second.to_str().unwrap()).unwrap();
+            let second_config = get_config().yuzu;
+            let history_file = fixture.join("storage.json");
+            let old_history = std::fs::read(&history_file).unwrap();
+            std::fs::remove_file(&history_file).unwrap();
+            std::fs::create_dir(&history_file).unwrap();
+            assert!(save_yuzu_install_result(&initial, &captured, "new", EDEN_BRANCH).is_err());
+            assert_eq!(yuzu_config_for_install(&initial, &captured), initial);
+            std::fs::remove_dir(&history_file).unwrap();
+            std::fs::write(history_file, old_history).unwrap();
+
+            save_yuzu_install_result(&initial, &captured, "new", EDEN_BRANCH).unwrap();
+            assert_eq!(get_config().yuzu, second_config);
+            update_yuzu_path(first.to_str().unwrap()).unwrap();
+            let restored = get_config().yuzu;
+            assert_eq!(restored.yuzu_version.as_deref(), Some("new"));
+            assert_eq!(restored.yuzu_firmware, initial.yuzu_firmware);
+
+            std::fs::remove_file(&config_file).unwrap();
+            std::fs::create_dir(&config_file).unwrap();
+            assert!(save_yuzu_install_result(&initial, &captured, "newer", EDEN_BRANCH).is_err());
+            assert_eq!(get_config().yuzu, restored);
+            return;
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let current = std::env::current_exe().unwrap();
+        let test = fixture.path().join(current.file_name().unwrap());
+        std::fs::copy(current, &test).unwrap();
+        std::fs::write(fixture.path().join("config.json"), "{}").unwrap();
+        let output = Command::new(test)
+            .env(FIXTURE, fixture.path())
+            .args(["--exact", TEST])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn yuzu_bad_or_incomplete_packages_leave_the_installed_program_intact() {
+        use std::io::Write;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("emulators");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("eden.exe"), "old Eden").unwrap();
+        std::fs::write(root.join("citron.exe"), "old Citron").unwrap();
+        let bad_zip = fixture.path().join("bad.zip");
+        std::fs::write(&bad_zip, "bad zip").unwrap();
+        let incomplete_zip = fixture.path().join("incomplete.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&incomplete_zip).unwrap());
+        zip.start_file("citron.exe", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"wrong branch").unwrap();
+        zip.finish().unwrap();
+
+        for package in [bad_zip, incomplete_zip] {
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let reporter = events.clone();
+            let result = install_yuzu_package(&package, &root, EDEN_BRANCH, false, move |event| {
+                reporter.lock().unwrap().push(event);
+            })
+            .await;
+            assert!(result.is_err());
+            let events = events.lock().unwrap();
+            assert_eq!(events.len(), 2);
+            assert!(matches!(&events[1], ProgressEvent::StepUpdate { step }
+                if step.id == STEP_EXTRACT && step.status == ProgressStatus::Error));
+            assert_eq!(std::fs::read(root.join("eden.exe")).unwrap(), b"old Eden");
+            assert_eq!(
+                std::fs::read(root.join("citron.exe")).unwrap(),
+                b"old Citron"
+            );
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn yuzu_auto_hdr_renames_the_new_program_and_preserves_unidentified_cemu() {
+        use std::io::Write;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("emulators");
+        let package = fixture.path().join("eden.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&package).unwrap());
+        zip.start_file("eden.exe", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"new Eden").unwrap();
+        zip.finish().unwrap();
+
+        std::fs::create_dir(&root).unwrap();
+        let cemu = root.join("cemu.exe");
+        std::fs::write(&cemu, "unidentified Cemu").unwrap();
+        let exe = install_yuzu_package(&package, &root, EDEN_BRANCH, true, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(exe, root.join("eden.exe"));
+        assert_eq!(std::fs::read(&cemu).unwrap(), b"unidentified Cemu");
+
+        std::fs::remove_file(&cemu).unwrap();
+        let exe = install_yuzu_package(&package, &root, EDEN_BRANCH, true, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(exe, cemu);
+        std::fs::write(&cemu, "old Eden").unwrap();
+        record_yuzu_install(&root, &cemu, "old", EDEN_BRANCH).unwrap();
+        assert_eq!(
+            install_yuzu_package(&package, &root, EDEN_BRANCH, true, |_| {})
+                .await
+                .unwrap(),
+            cemu
+        );
+        assert_eq!(std::fs::read(&cemu).unwrap(), b"new Eden");
+    }
     use crate::models::release::{ReleaseAsset, ReleaseInfo};
     use tempfile::tempdir;
 

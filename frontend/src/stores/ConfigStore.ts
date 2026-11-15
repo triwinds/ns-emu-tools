@@ -15,12 +15,15 @@ export const useConfigStore = defineStore('config', {
     updateInfo: null as UpdateCheckResult | null,
   }),
   actions: {
-    async reloadConfig() {
+    async reloadConfig(isCurrent: () => boolean = () => true) {
       try {
         const config = await getConfig()
+        if (!isCurrent()) return false
         this.config = config as unknown as AppConfig
+        return true
       } catch (e) {
         console.error('Failed to load config:', e)
+        return false
       }
     },
     async initCurrentVersion() {

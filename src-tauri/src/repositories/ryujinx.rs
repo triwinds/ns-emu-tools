@@ -4,7 +4,7 @@
 
 use crate::error::{AppError, AppResult};
 use crate::models::release::ReleaseInfo;
-use crate::services::network::{request_git_api, request_github_api};
+use crate::services::network::request_git_api;
 use tracing::{debug, info, warn};
 
 /// Ryujinx Forgejo Mainline Releases API
@@ -13,9 +13,9 @@ const RYUJINX_MAINLINE_API: &str = "https://git.ryujinx.app/api/v1/repos/ryubing
 /// Ryujinx Forgejo Canary Releases API
 const RYUJINX_CANARY_API: &str = "https://git.ryujinx.app/api/v1/repos/ryubing/canary/releases";
 
-/// Ryujinx Nextendo GitHub Releases API
+/// Ryujinx Nextendo Forgejo Releases API
 const RYUJINX_NEXTENDO_API: &str =
-    "https://api.github.com/repos/NextendoNetwork/Ryujinx-Nextendo/releases";
+    "https://git.nextendo.network/api/v1/repos/NextendoNetwork/Ryujinx-Nextendo/releases";
 
 /// 获取所有 Ryujinx Release 信息（根据分支）
 pub async fn get_all_ryujinx_release_infos(branch: &str) -> AppResult<Vec<ReleaseInfo>> {
@@ -40,7 +40,7 @@ fn parse_nextendo_release(data: &serde_json::Value) -> Option<ReleaseInfo> {
     if data["draft"].as_bool().unwrap_or(false) || data["prerelease"].as_bool().unwrap_or(false) {
         return None;
     }
-    let release = ReleaseInfo::from_github_api(data)?;
+    let release = ReleaseInfo::from_forgejo_api(data)?;
     // The repository also publishes build-deps, which is not an emulator release.
     nextendo_version_parts(&release.tag_name)?;
     Some(release)
@@ -48,10 +48,10 @@ fn parse_nextendo_release(data: &serde_json::Value) -> Option<ReleaseInfo> {
 
 pub async fn get_all_nextendo_ryujinx_release_infos() -> AppResult<Vec<ReleaseInfo>> {
     info!("正在获取 Ryujinx Nextendo 的所有发布信息");
-    let data = request_github_api(RYUJINX_NEXTENDO_API).await?;
+    let data = request_git_api(RYUJINX_NEXTENDO_API).await?;
     let mut releases: Vec<ReleaseInfo> = data
         .as_array()
-        .ok_or_else(|| AppError::InvalidArgument("无效的 GitHub API 响应格式".to_string()))?
+        .ok_or_else(|| AppError::InvalidArgument("无效的 Forgejo API 响应格式".to_string()))?
         .iter()
         .filter_map(parse_nextendo_release)
         .collect();
@@ -128,7 +128,7 @@ async fn get_nextendo_ryujinx_release_info_by_version(version: &str) -> AppResul
     }
     let tag = format!("v{}", version.trim_start_matches('v'));
     let url = format!("{}/tags/{}", RYUJINX_NEXTENDO_API, tag);
-    let data = request_github_api(&url).await?;
+    let data = request_git_api(&url).await?;
     parse_nextendo_release(&data).ok_or_else(|| {
         AppError::InvalidArgument(format!("无法解析 Ryujinx Nextendo 版本 {} 的信息", version))
     })
@@ -161,7 +161,10 @@ pub async fn get_canary_ryujinx_release_info_by_version(version: &str) -> AppRes
 /// 获取所有 Ryujinx 版本号
 pub async fn get_all_ryujinx_release_versions(branch: &str) -> AppResult<Vec<String>> {
     let releases = get_all_ryujinx_release_infos(branch).await?;
-    let versions: Vec<String> = releases.iter().map(|r| r.tag_name.clone()).collect();
+    let versions: Vec<String> = releases
+        .into_iter()
+        .map(|release| release.tag_name)
+        .collect();
     Ok(versions)
 }
 
@@ -255,7 +258,7 @@ mod tests {
             "body": "Nextendo release notes",
             "assets": [{
                 "name": "Nextendo-1.8.14-win-x64.zip",
-                "browser_download_url": "https://github.com/NextendoNetwork/Ryujinx-Nextendo/releases/download/v1.8.14/Nextendo-1.8.14-win-x64.zip"
+                "browser_download_url": "https://git.nextendo.network/NextendoNetwork/Ryujinx-Nextendo/releases/download/v1.8.14/Nextendo-1.8.14-win-x64.zip"
             }]
         });
         let release = parse_nextendo_release(&data).unwrap();
@@ -263,7 +266,7 @@ mod tests {
         assert_eq!(release.description, "Nextendo release notes");
         assert!(release.assets[0]
             .download_url
-            .contains("NextendoNetwork/Ryujinx-Nextendo"));
+            .starts_with("https://git.nextendo.network/NextendoNetwork/Ryujinx-Nextendo/"));
         data["tag_name"] = serde_json::json!("build-deps");
         assert!(parse_nextendo_release(&data).is_none());
         data["tag_name"] = serde_json::json!("v1.8.15");

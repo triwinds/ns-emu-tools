@@ -360,8 +360,10 @@ pub fn extract_dmg(dmg_path: &Path, target_path: &Path) -> AppResult<PathBuf> {
     );
 
     // 创建临时挂载点
-    let mount_point = std::env::temp_dir().join(format!("dmg_mount_{}", std::process::id()));
-    std::fs::create_dir_all(&mount_point)?;
+    let mount_point = tempfile::Builder::new()
+        .prefix("dmg_mount_")
+        .tempdir()?
+        .keep();
     let mut mount_guard = DmgMountGuard::new(mount_point.clone());
 
     // 挂载 DMG
@@ -443,17 +445,13 @@ pub fn extract_and_install_app_from_tar_gz(
     info!("从 tar.gz 提取 .app: {}", tar_gz_path.display());
 
     // 解压到临时目录
-    let tmp_dir = std::env::temp_dir().join(format!("app_extract_{}", std::process::id()));
-    if tmp_dir.exists() {
-        std::fs::remove_dir_all(&tmp_dir)?;
-    }
-    std::fs::create_dir_all(&tmp_dir)?;
+    let tmp_dir = tempfile::Builder::new().prefix("app_extract_").tempdir()?;
 
     // 使用现有的 extract_tar_gz
-    extract_tar_gz(tar_gz_path, &tmp_dir)?;
+    extract_tar_gz(tar_gz_path, tmp_dir.path())?;
 
     // 在解压目录中递归查找目标 .app
-    let app_path = find_app_recursive(&tmp_dir, app_name)?;
+    let app_path = find_app_recursive(tmp_dir.path(), app_name)?;
 
     // 确保目标目录存在
     std::fs::create_dir_all(target_path)?;
@@ -473,7 +471,7 @@ pub fn extract_and_install_app_from_tar_gz(
         .output()?;
 
     // 清理临时目录
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    drop(tmp_dir);
 
     if !copy_result.status.success() {
         return Err(AppError::Extract(format!(

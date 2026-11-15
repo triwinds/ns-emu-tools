@@ -19,7 +19,7 @@ static EDEN_PACKAGE_LINKS: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"\[[^\]\r\n]*\]\((https://[^\s)]+)\)").expect("valid Eden package link regex")
 });
 const CITRON_STABLE_RELEASES_API: &str =
-    "https://api.github.com/repos/citron-neo/emulator/releases";
+    "https://git.mythrax-rs.org/api/v1/repos/Citron-NEO/emulator/releases";
 const CITRON_NIGHTLY_RELEASES_API: &str = "https://api.github.com/repos/citron-neo/CI/releases";
 
 fn unsupported_yuzu_branch_error(branch: &str) -> AppError {
@@ -30,19 +30,11 @@ fn unsupported_yuzu_branch_error(branch: &str) -> AppError {
 }
 
 pub async fn get_all_yuzu_release_versions(branch: &str) -> AppResult<Vec<String>> {
-    match normalize_yuzu_branch(branch) {
-        Some(EDEN_BRANCH) => get_eden_all_release_versions().await,
-        Some(EDEN_NIGHTLY_BRANCH) => {
-            let releases = get_eden_all_release_info_for_branch(EDEN_NIGHTLY_BRANCH).await?;
-            Ok(releases
-                .into_iter()
-                .map(|release| release.tag_name)
-                .collect())
-        }
-        Some(CITRON_STABLE_BRANCH) => get_citron_all_release_versions(CITRON_STABLE_BRANCH).await,
-        Some(CITRON_NIGHTLY_BRANCH) => get_citron_all_release_versions(CITRON_NIGHTLY_BRANCH).await,
-        _ => Err(unsupported_yuzu_branch_error(branch)),
-    }
+    Ok(get_yuzu_all_release_info(branch)
+        .await?
+        .into_iter()
+        .map(|release| release.tag_name)
+        .collect())
 }
 
 pub async fn get_yuzu_all_release_info(branch: &str) -> AppResult<Vec<ReleaseInfo>> {
@@ -156,14 +148,6 @@ fn parse_eden_release(data: &serde_json::Value) -> Option<ReleaseInfo> {
     Some(release)
 }
 
-fn citron_releases_api(branch: &str) -> Option<&'static str> {
-    match normalize_yuzu_branch(branch)? {
-        CITRON_STABLE_BRANCH => Some(CITRON_STABLE_RELEASES_API),
-        CITRON_NIGHTLY_BRANCH => Some(CITRON_NIGHTLY_RELEASES_API),
-        _ => None,
-    }
-}
-
 pub fn yuzu_release_api_for_branch(branch: &str) -> Option<&'static str> {
     match normalize_yuzu_branch(branch)? {
         EDEN_BRANCH => Some(EDEN_RELEASES_API),
@@ -175,16 +159,25 @@ pub fn yuzu_release_api_for_branch(branch: &str) -> Option<&'static str> {
 }
 
 async fn get_citron_all_release_info(branch: &str) -> AppResult<Vec<ReleaseInfo>> {
-    let api = citron_releases_api(branch).ok_or_else(|| unsupported_yuzu_branch_error(branch))?;
     info!("Fetching Citron release information for {}", branch);
 
-    let data = request_github_api(api).await?;
+    let (data, parse): (_, fn(&serde_json::Value) -> Option<ReleaseInfo>) = match branch {
+        CITRON_STABLE_BRANCH => (
+            request_git_api(CITRON_STABLE_RELEASES_API).await?,
+            ReleaseInfo::from_forgejo_api,
+        ),
+        CITRON_NIGHTLY_BRANCH => (
+            request_github_api(CITRON_NIGHTLY_RELEASES_API).await?,
+            ReleaseInfo::from_github_api,
+        ),
+        _ => return Err(unsupported_yuzu_branch_error(branch)),
+    };
 
     let releases: Vec<ReleaseInfo> = data
         .as_array()
-        .ok_or_else(|| AppError::InvalidArgument("Invalid GitHub API response".to_string()))?
+        .ok_or_else(|| AppError::InvalidArgument(format!("Invalid Citron {branch} API response")))?
         .iter()
-        .filter_map(ReleaseInfo::from_github_api)
+        .filter_map(parse)
         .collect();
 
     let releases = if normalize_yuzu_branch(branch) == Some(CITRON_NIGHTLY_BRANCH) {
@@ -197,14 +190,7 @@ async fn get_citron_all_release_info(branch: &str) -> AppResult<Vec<ReleaseInfo>
     Ok(releases)
 }
 
-async fn get_citron_all_release_versions(branch: &str) -> AppResult<Vec<String>> {
-    let releases = get_citron_all_release_info(branch).await?;
-    let versions: Vec<String> = releases.iter().map(|r| r.tag_name.clone()).collect();
-    Ok(versions)
-}
-
 async fn get_citron_release_info_by_version(version: &str, branch: &str) -> AppResult<ReleaseInfo> {
-    let api = citron_releases_api(branch).ok_or_else(|| unsupported_yuzu_branch_error(branch))?;
     info!(
         "Fetching Citron release information for {} ({})",
         version, branch
@@ -223,12 +209,18 @@ async fn get_citron_release_info_by_version(version: &str, branch: &str) -> AppR
             });
     }
 
-    let url = format!("{}/tags/{}", api, version);
-    let data = request_github_api(&url).await?;
+    let url = format!(
+        "{}/tags/{}",
+        CITRON_STABLE_RELEASES_API,
+        urlencoding::encode(version)
+    );
+    let data = request_git_api(&url).await?;
 
-    ReleaseInfo::from_github_api(&data).ok_or_else(|| {
-        AppError::InvalidArgument(format!("Unable to parse Citron release {}", version))
-    })
+    ReleaseInfo::from_forgejo_api(&data)
+        .filter(|release| !release.tag_name.is_empty())
+        .ok_or_else(|| {
+            AppError::InvalidArgument(format!("Unable to parse Citron release {}", version))
+        })
 }
 
 fn normalize_citron_nightly_releases(releases: Vec<ReleaseInfo>) -> Vec<ReleaseInfo> {
@@ -404,7 +396,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn test_get_citron_stable_releases() {
-        let versions = get_citron_all_release_versions(CITRON_STABLE_BRANCH)
+        let versions = get_all_yuzu_release_versions(CITRON_STABLE_BRANCH)
             .await
             .unwrap();
         assert!(!versions.is_empty());
@@ -417,7 +409,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn test_get_citron_nightly_releases() {
-        let versions = get_citron_all_release_versions(CITRON_NIGHTLY_BRANCH)
+        let versions = get_all_yuzu_release_versions(CITRON_NIGHTLY_BRANCH)
             .await
             .unwrap();
         assert!(!versions.is_empty());
@@ -428,33 +420,32 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_citron_github_release() {
+    fn test_parse_citron_stable_forgejo_release() {
         let json = serde_json::json!({
             "name": "2026-04-27",
             "tag_name": "2026-04-27",
             "body": "Citron release notes",
             "published_at": "2026-04-27T00:00:00Z",
             "prerelease": false,
-            "html_url": "https://github.com/citron-neo/emulator/releases/tag/2026-04-27",
+            "html_url": "https://git.mythrax-rs.org/Citron-NEO/emulator/releases/tag/2026-04-27",
             "assets": [
                 {
                     "name": "Citron-windows-nightly-0237a9b88-x64-msvc.zip",
-                    "browser_download_url": "https://github.com/citron-neo/emulator/releases/download/2026-04-27/Citron-windows-nightly-0237a9b88-x64-msvc.zip",
-                    "size": 40495923,
-                    "content_type": "application/zip"
+                    "browser_download_url": "https://git.mythrax-rs.org/Citron-NEO/emulator/releases/download/2026-04-27/Citron-windows-nightly-0237a9b88-x64-msvc.zip",
+                    "size": 40497628
                 }
             ]
         });
 
-        let release = ReleaseInfo::from_github_api(&json).unwrap();
+        let release = ReleaseInfo::from_forgejo_api(&json).unwrap();
 
         assert_eq!(release.tag_name, "2026-04-27");
         assert_eq!(release.description, "Citron release notes");
         assert_eq!(release.assets.len(), 1);
-        assert_eq!(
-            release.assets[0].content_type.as_deref(),
-            Some("application/zip")
-        );
+        assert_eq!(release.assets[0].size, 40497628);
+        assert!(release.assets[0]
+            .download_url
+            .starts_with("https://git.mythrax-rs.org/"));
     }
 
     #[test]

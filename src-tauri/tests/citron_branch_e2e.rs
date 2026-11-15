@@ -251,7 +251,11 @@ async fn assert_citron_install_backend_e2e(branch: &str, expected_api_fragment: 
 #[tokio::test]
 #[ignore]
 async fn citron_stable_backend_e2e() {
-    assert_citron_backend_e2e(CITRON_STABLE_BRANCH, "citron-neo/emulator").await;
+    assert_citron_backend_e2e(
+        CITRON_STABLE_BRANCH,
+        "git.mythrax-rs.org/api/v1/repos/Citron-NEO/emulator",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -263,7 +267,11 @@ async fn citron_nightly_backend_e2e() {
 #[tokio::test]
 #[ignore]
 async fn citron_stable_install_backend_e2e() {
-    assert_citron_install_backend_e2e(CITRON_STABLE_BRANCH, "citron-neo/emulator").await;
+    assert_citron_install_backend_e2e(
+        CITRON_STABLE_BRANCH,
+        "git.mythrax-rs.org/api/v1/repos/Citron-NEO/emulator",
+    )
+    .await;
 }
 
 #[tokio::test]

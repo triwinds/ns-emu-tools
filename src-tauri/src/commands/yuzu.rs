@@ -3,8 +3,10 @@
 //! 暴露给前端的 Yuzu/Eden 管理命令
 
 use crate::commands::wait_for_emulator_exit;
+use crate::config::get_config;
 use crate::models::response::ApiResponse;
-use crate::repositories::yuzu::get_yuzu_all_release_info;
+use crate::repositories::yuzu::get_all_yuzu_release_versions;
+use crate::services::emulator_install::install_root;
 use crate::services::installer::{
     error_step, install_steps, pending_step, running_step, success_step, InstallReporter, StepKind,
 };
@@ -19,11 +21,8 @@ pub async fn get_all_yuzu_versions(branch: String) -> Result<ApiResponse<Vec<Str
     let branch = normalize_yuzu_branch_for_config(&branch);
     info!("获取 {} 所有版本", get_emu_name(&branch));
 
-    match get_yuzu_all_release_info(&branch).await {
-        Ok(releases) => {
-            let versions: Vec<String> = releases.iter().map(|r| r.tag_name.clone()).collect();
-            Ok(ApiResponse::success(versions))
-        }
+    match get_all_yuzu_release_versions(&branch).await {
+        Ok(versions) => Ok(ApiResponse::success(versions)),
         Err(e) => {
             error!("获取版本列表失败: {}", e);
             Err(e.to_string())
@@ -39,6 +38,8 @@ pub async fn install_yuzu_by_version(
     window: Window,
 ) -> Result<ApiResponse<()>, String> {
     let branch = normalize_yuzu_branch_for_config(&branch);
+    let config = get_config();
+    let root = install_root(&config.yuzu.yuzu_path);
     info!("安装 {} 版本: {}", get_emu_name(&branch), target_version);
     let reporter = InstallReporter::from_window(window.clone());
     reporter.start(install_steps(format!("下载 {}", get_emu_name(&branch))));
@@ -60,7 +61,7 @@ pub async fn install_yuzu_by_version(
     }
 
     if let Err(error_message) = wait_for_emulator_exit(&window, get_emu_name(&branch), || {
-        is_target_app_running(&branch)
+        is_target_app_running_at(&root, &branch)
     })
     .await
     {
@@ -71,7 +72,7 @@ pub async fn install_yuzu_by_version(
 
     // 安装
     let reporter_clone = reporter.clone();
-    let result = install_yuzu(&target_version, &branch, move |event| {
+    let result = install_yuzu_at(&target_version, &branch, config, root, move |event| {
         reporter_clone.emit(event)
     })
     .await;
@@ -324,8 +325,10 @@ pub fn switch_yuzu_branch(branch: String) -> Result<ApiResponse<()>, String> {
     info!("切换 Yuzu 分支到: {}", branch);
 
     let mut cfg = CONFIG.write();
-    cfg.yuzu.branch = branch;
-    cfg.save().map_err(|e| e.to_string())?;
+    let mut updated = cfg.clone();
+    updated.yuzu.branch = branch;
+    updated.save().map_err(|e| e.to_string())?;
+    cfg.yuzu = updated.yuzu;
 
     Ok(ApiResponse::success(()))
 }

@@ -90,6 +90,18 @@ pub async fn get_firmware_infos_from_github() -> AppResult<Vec<FirmwareInfo>> {
     Ok(infos)
 }
 
+fn select_firmware<'a>(
+    infos: &'a [FirmwareInfo],
+    requested_version: Option<&str>,
+) -> Option<&'a FirmwareInfo> {
+    match requested_version {
+        Some(version) => infos.iter().rev().find(|info| info.version == version),
+        None => infos
+            .iter()
+            .find(|info| !info.version.is_empty() && !info.url.is_empty()),
+    }
+}
+
 /// 安装固件（通用版本，支持安装事件）
 pub async fn install_firmware<F>(
     firmware_version: &str,
@@ -99,7 +111,18 @@ pub async fn install_firmware<F>(
 where
     F: Fn(ProgressEvent) + Send + Sync + 'static + Clone,
 {
-    info!("开始安装固件版本：{}", firmware_version);
+    install_firmware_version(Some(firmware_version), target_firmware_path, on_event).await
+}
+
+pub(crate) async fn install_firmware_version<F>(
+    firmware_version: Option<&str>,
+    target_firmware_path: &Path,
+    on_event: F,
+) -> AppResult<String>
+where
+    F: Fn(ProgressEvent) + Send + Sync + 'static + Clone,
+{
+    info!("开始安装固件版本：{}", firmware_version.unwrap_or("latest"));
 
     // 步骤1: 获取固件信息
     on_event(ProgressEvent::StepUpdate {
@@ -140,15 +163,10 @@ where
         }
     };
 
-    let firmware_map: std::collections::HashMap<_, _> = firmware_infos
-        .iter()
-        .map(|fi| (fi.version.as_str(), fi))
-        .collect();
-
-    let target_info = match firmware_map.get(firmware_version) {
+    let target_info = match select_firmware(&firmware_infos, firmware_version) {
         Some(info) => info,
         None => {
-            let err_msg = format!("找不到固件版本: {}", firmware_version);
+            let err_msg = format!("找不到固件版本: {}", firmware_version.unwrap_or("latest"));
             on_event(ProgressEvent::StepUpdate {
                 step: ProgressStep {
                     id: "fetch_firmware_info".to_string(),
@@ -423,14 +441,14 @@ where
         },
     });
 
-    info!("固件 {} 解压成功", firmware_version);
+    info!("固件 {} 解压成功", target_info.version);
 
     // 清理下载文件
     if auto_delete {
         let _ = tokio::fs::remove_file(&result.path).await;
     }
 
-    Ok(firmware_version.to_string())
+    Ok(target_info.version.clone())
 }
 
 /// Ryujinx 固件文件重组织
@@ -1051,4 +1069,29 @@ mod tests {
 
         println!("\n========== 测试完成 ==========\n");
     }
+}
+#[test]
+fn default_firmware_uses_the_first_installable_release_and_explicit_tags_use_the_last_match() {
+    let firmware = |version: &str, url: &str| FirmwareInfo {
+        name: version.to_string(),
+        version: version.to_string(),
+        url: url.to_string(),
+        filename: "firmware.zip".to_string(),
+        size: "1 B".to_string(),
+    };
+    let releases = [
+        firmware("21.0.0", ""),
+        firmware("20.1.0", "first.zip"),
+        firmware("20.1.0", "last.zip"),
+        firmware("20.0.0", "older.zip"),
+    ];
+    assert_eq!(select_firmware(&releases, None).unwrap().version, "20.1.0");
+    assert_eq!(select_firmware(&releases, None).unwrap().url, "first.zip");
+    assert_eq!(
+        select_firmware(&releases, Some("20.1.0")).unwrap().url,
+        "last.zip"
+    );
+    assert!(select_firmware(&releases, Some("latest")).is_none());
+    assert!(select_firmware(&releases, Some("v20.1.0")).is_none());
+    assert!(select_firmware(&[], None).is_none());
 }

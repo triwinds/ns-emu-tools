@@ -7,6 +7,7 @@ pub mod cheats_parser;
 pub mod crypto;
 pub mod doh;
 pub mod downloader;
+pub(crate) mod emulator_install;
 pub mod firmware;
 pub mod graphics_components;
 pub mod installer;
