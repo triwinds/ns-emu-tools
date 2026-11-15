@@ -6,7 +6,7 @@ use tempfile::{Builder, TempDir};
 use tracing::warn;
 
 // Downloads use a shared cache and the two families can share an install directory.
-pub(super) static INSTALL_FLOW_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static INSTALL_FLOW_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(super) static INSTALL_PATH_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 
 pub(crate) fn install_root(path: &Path) -> PathBuf {
@@ -29,7 +29,6 @@ pub(super) fn staging_dir(root: &Path, prefix: &str) -> AppResult<TempDir> {
     Ok(Builder::new().prefix(prefix).tempdir_in(root)?)
 }
 
-#[cfg(not(target_os = "macos"))]
 pub(super) fn is_staged_file(staging: &Path, path: &Path) -> bool {
     path.is_file()
         && path.canonicalize().is_ok_and(|path| {
@@ -60,8 +59,13 @@ enum Change {
         original: PathBuf,
         backup: PathBuf,
     },
+    Moved {
+        source: PathBuf,
+        destination: PathBuf,
+    },
     #[cfg(not(target_os = "macos"))]
     File(PathBuf),
+    #[cfg(not(target_os = "macos"))]
     Directory(PathBuf),
 }
 
@@ -112,17 +116,23 @@ impl Replacement {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
-    pub(super) fn move_bundle(&mut self, source: &Path, destination: &Path) -> AppResult<()> {
+    pub(super) fn replace_directory(&mut self, source: &Path, destination: &Path) -> AppResult<()> {
         if destination.exists() && !destination.is_dir() {
             return Err(AppError::DirectoryNotFound(
                 destination.display().to_string(),
             ));
         }
         self.displace(destination)?;
+        self.move_entry(source, destination)?;
+        Ok(())
+    }
+
+    pub(super) fn move_entry(&mut self, source: &Path, destination: &Path) -> AppResult<()> {
         fs::rename(source, destination)?;
-        self.changes
-            .push(Change::Directory(destination.to_path_buf()));
+        self.changes.push(Change::Moved {
+            source: source.to_path_buf(),
+            destination: destination.to_path_buf(),
+        });
         Ok(())
     }
 
@@ -186,13 +196,18 @@ impl Replacement {
         while let Some(change) = self.changes.pop() {
             let result = match &change {
                 Change::Displaced { original, backup } => fs::rename(backup, original),
+                Change::Moved {
+                    source,
+                    destination,
+                } => fs::rename(destination, source),
                 #[cfg(not(target_os = "macos"))]
                 Change::File(path) => fs::remove_file(path),
+                #[cfg(not(target_os = "macos"))]
                 Change::Directory(path) => fs::remove_dir_all(path),
             };
             if let Err(error) = result {
                 if error.kind() != ErrorKind::NotFound
-                    || matches!(&change, Change::Displaced { .. })
+                    || matches!(&change, Change::Displaced { .. } | Change::Moved { .. })
                 {
                     failed = true;
                     warn!("恢复模拟器安装文件失败: {:?}: {}", change, error);

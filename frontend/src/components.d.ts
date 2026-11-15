@@ -20,6 +20,7 @@ declare module 'vue' {
     NativeNrControls: typeof import('./components/NativeNrControls.vue')['default']
     NewVersionDialog: typeof import('./components/NewVersionDialog.vue')['default']
     NrPresetControls: typeof import('./components/NrPresetControls.vue')['default']
+    Ns2EmulatorPage: typeof import('./components/Ns2EmulatorPage.vue')['default']
     OtherLinkItem: typeof import('./components/OtherLinkItem.vue')['default']
     ProgressDialog: typeof import('./components/ProgressDialog.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']

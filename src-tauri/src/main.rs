@@ -232,6 +232,12 @@ fn main() {
             commands::common::cancel_download_command,
             // Yuzu commands
             commands::yuzu::get_all_yuzu_versions,
+            commands::ns2::get_ns2_status,
+            commands::ns2::update_ns2_install_parent,
+            commands::ns2::get_ns2_versions,
+            commands::ns2::get_ns2_changelog,
+            commands::ns2::install_ns2_version,
+            commands::ns2::start_ns2,
             commands::yuzu::install_yuzu_by_version,
             commands::yuzu::detect_yuzu_version_command,
             commands::yuzu::start_yuzu_command,

@@ -4,6 +4,7 @@
 
 pub mod cheats;
 pub mod graphics_components;
+pub mod ns2;
 pub mod progress;
 pub mod release;
 pub mod response;

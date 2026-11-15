@@ -357,6 +357,11 @@ export interface RyujinxConfig {
   branch: string
 }
 
+export interface Ns2Config {
+  lichii_parent: string | null
+  eglantine_parent: string | null
+}
+
 /** 网络设置 */
 export interface NetworkSetting {
   githubApiMode: string
@@ -410,6 +415,7 @@ export interface CommonSetting {
 export interface Config {
   yuzu: YuzuConfig
   ryujinx: RyujinxConfig
+  ns2: Ns2Config
   setting: CommonSetting
 }
 
@@ -418,6 +424,39 @@ export interface Storage {
   yuzu_history: Record<string, YuzuConfig>
   ryujinx_history: Record<string, RyujinxConfig>
   yuzu_save_backup_path: string
+}
+
+export type Ns2Emulator = 'lichii' | 'eglantine'
+
+export interface Ns2Status {
+  path: string
+  installed: boolean
+  installedVersion: string | null
+  platformSupported: boolean
+}
+
+export function getNs2Status(emulator: Ns2Emulator) {
+  return invokeCommand<Ns2Status>('get_ns2_status', { emulator })
+}
+
+export function updateNs2InstallParent(emulator: Ns2Emulator, parent: string) {
+  return invokeCommand<Ns2Status>('update_ns2_install_parent', { emulator, parent })
+}
+
+export function getNs2Versions(emulator: Ns2Emulator) {
+  return invokeCommand<string[]>('get_ns2_versions', { emulator }, { notifyOnError: false })
+}
+
+export function getNs2Changelog(emulator: Ns2Emulator, version: string) {
+  return invokeCommand<string>('get_ns2_changelog', { emulator, version }, { notifyOnError: false })
+}
+
+export function installNs2Version(emulator: Ns2Emulator, version: string) {
+  return invokeCommand<void>('install_ns2_version', { emulator, version })
+}
+
+export function startNs2(emulator: Ns2Emulator) {
+  return invokeCommand<void>('start_ns2', { emulator })
 }
 
 // ============ Yuzu API ============

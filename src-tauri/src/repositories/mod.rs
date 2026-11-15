@@ -4,6 +4,7 @@
 
 pub mod app_info;
 pub mod config_data;
+pub(crate) mod ns2;
 pub mod ryujinx;
 pub mod yuzu;
 

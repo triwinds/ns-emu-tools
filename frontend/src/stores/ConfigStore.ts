@@ -8,6 +8,7 @@ export const useConfigStore = defineStore('config', {
     config: {
       yuzu: {},
       ryujinx: {},
+      ns2: { lichii_parent: null, eglantine_parent: null },
       setting: {}
     } as AppConfig,
     currentVersion: '',

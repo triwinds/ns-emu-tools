@@ -15,6 +15,7 @@ pub mod keys;
 pub mod msvc;
 pub mod nca;
 pub mod network;
+pub(crate) mod ns2;
 pub mod ryujinx;
 pub mod save_manager;
 pub mod updater;

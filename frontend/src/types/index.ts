@@ -1,10 +1,12 @@
 // Composables
 import type { GraphicsAdvanced } from '@/utils/graphicsAdvanced'
 import type { NrPreset } from '@/utils/nrPresets'
+import type { Ns2Config } from '@/utils/tauri'
 
 export interface AppConfig {
   yuzu: YuzuConfig
   ryujinx: RyujinxConfig
+  ns2: Ns2Config
   setting: Setting
 }
 

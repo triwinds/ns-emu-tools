@@ -773,7 +773,7 @@ fn replace_ryujinx_package(root: &Path, source: &Path) -> AppResult<()> {
             #[cfg(target_os = "macos")]
             {
                 let destination = root.join(RYUJINX_APP_NAME);
-                replacement.move_bundle(source, &destination)?;
+                replacement.replace_directory(source, &destination)?;
                 finalize_macos_app_install(&destination, Some("Ryujinx"))?;
                 info!("macOS .app 安装后处理完成");
             }

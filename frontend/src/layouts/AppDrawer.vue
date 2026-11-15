@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import {onMounted, ref} from "vue";
+import {onMounted, ref, watch} from "vue";
 import {
   mdiCog,
   mdiCommentQuestionOutline,
@@ -10,6 +10,7 @@ import {
   mdiMemory,
   mdiMonitorShimmer,
   mdiNewBox,
+  mdiNintendoSwitch,
   mdiTestTube,
 } from '@mdi/js'
 import {useEmitter} from "@/plugins/mitt";
@@ -27,13 +28,18 @@ const configStore = useConfigStore()
 import router from "@/router";
 
 const theme = useTheme()
+const emulatorPages = ['yuzu', 'ryujinx', 'ns2/lichii', 'ns2/eglantine']
+
+watch(() => router.currentRoute.value.path, path => {
+  if (path.startsWith('/ns2/') && !open.value.includes('ns2')) open.value.push('ns2')
+}, { immediate: true })
 
 
 onMounted(async () => {
   await configStore.initCurrentVersion()
   await configStore.reloadConfig()
   configStore.checkUpdate(false)
-  if (!['yuzu', 'ryujinx'].includes(configStore.config.setting.ui.lastOpenEmuPage)) {
+  if (!emulatorPages.includes(configStore.config.setting.ui.lastOpenEmuPage)) {
     configStore.config.setting.ui.lastOpenEmuPage = 'ryujinx'
     updateLastOpenEmuPage('ryujinx')
   }
@@ -98,6 +104,20 @@ function openReleasePage() {
         </template>
         <v-list-item-title>Ryujinx 模拟器</v-list-item-title>
       </v-list-item>
+
+      <v-list-group value="ns2">
+        <template #activator="{ props }">
+          <v-list-item v-bind="props" title="NS2 模拟器">
+            <template #prepend>
+              <div class="my-prepend-box">
+                <v-icon color="primary" :icon="mdiNintendoSwitch" />
+              </div>
+            </template>
+          </v-list-item>
+        </template>
+        <v-list-item to="/ns2/lichii" title="Lichii" />
+        <v-list-item to="/ns2/eglantine" title="Eglantine" />
+      </v-list-group>
 
       <v-list-item link to="/keys">
         <template v-slot:prepend>

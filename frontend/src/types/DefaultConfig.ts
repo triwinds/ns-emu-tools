@@ -18,6 +18,10 @@ export const defaultConfig: AppConfig = {
     "firmware": "",
     "branch": "ava"
   },
+  "ns2": {
+    "lichii_parent": null,
+    "eglantine_parent": null
+  },
   "setting": {
     "ui": {
       "lastOpenEmuPage": "",

@@ -23,6 +23,8 @@ declare module 'vue-router/auto-routes' {
     '/faq': RouteRecordInfo<'/faq', '/faq', Record<never, never>, Record<never, never>>,
     '/graphics': RouteRecordInfo<'/graphics', '/graphics', Record<never, never>, Record<never, never>>,
     '/keys': RouteRecordInfo<'/keys', '/keys', Record<never, never>, Record<never, never>>,
+    '/ns2/eglantine': RouteRecordInfo<'/ns2/eglantine', '/ns2/eglantine', Record<never, never>, Record<never, never>>,
+    '/ns2/lichii': RouteRecordInfo<'/ns2/lichii', '/ns2/lichii', Record<never, never>, Record<never, never>>,
     '/otherLinks': RouteRecordInfo<'/otherLinks', '/otherLinks', Record<never, never>, Record<never, never>>,
     '/ryujinx': RouteRecordInfo<'/ryujinx', '/ryujinx', Record<never, never>, Record<never, never>>,
     '/settings': RouteRecordInfo<'/settings', '/settings', Record<never, never>, Record<never, never>>,

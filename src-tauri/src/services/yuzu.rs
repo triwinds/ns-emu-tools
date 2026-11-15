@@ -914,7 +914,7 @@ where
                 #[cfg(target_os = "macos")]
                 {
                     let app = get_default_macos_bundle_path(&root, branch);
-                    replacement.move_bundle(&program, &app)?;
+                    replacement.replace_directory(&program, &app)?;
                     finalize_macos_app_install(
                         &app,
                         Some(get_default_macos_executable_name(branch)),

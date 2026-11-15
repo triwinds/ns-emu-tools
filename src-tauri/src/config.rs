@@ -653,9 +653,19 @@ pub struct Config {
     /// Ryujinx 配置
     #[serde(default)]
     pub ryujinx: RyujinxConfig,
+    #[serde(default)]
+    pub ns2: Ns2Config,
     /// 通用设置
     #[serde(default)]
     pub setting: CommonSetting,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ns2Config {
+    #[serde(default)]
+    pub lichii_parent: Option<PathBuf>,
+    #[serde(default)]
+    pub eglantine_parent: Option<PathBuf>,
 }
 
 impl Config {
@@ -727,7 +737,10 @@ fn normalize_download_backend_alias_value(backend: &mut String) -> bool {
 
 /// 更新上次打开的模拟器页面
 pub fn update_last_open_emu_page(page: &str) -> AppResult<()> {
-    let page = if page == "ryujinx" { "ryujinx" } else { "yuzu" };
+    let page = match page {
+        "ryujinx" | "ns2/lichii" | "ns2/eglantine" => page,
+        _ => "yuzu",
+    };
     let snapshot = {
         let mut config = CONFIG.write();
         if config.setting.ui.last_open_emu_page == page {
@@ -741,6 +754,25 @@ pub fn update_last_open_emu_page(page: &str) -> AppResult<()> {
         config.clone()
     };
 
+    schedule_config_save(snapshot)
+}
+
+pub(crate) fn update_ns2_parent(
+    emulator: crate::models::ns2::Ns2Emulator,
+    parent: PathBuf,
+) -> AppResult<()> {
+    let snapshot = {
+        let mut config = CONFIG.write();
+        let current = match emulator {
+            crate::models::ns2::Ns2Emulator::Lichii => &mut config.ns2.lichii_parent,
+            crate::models::ns2::Ns2Emulator::Eglantine => &mut config.ns2.eglantine_parent,
+        };
+        if current.as_ref() == Some(&parent) {
+            return Ok(());
+        }
+        *current = Some(parent);
+        config.clone()
+    };
     schedule_config_save(snapshot)
 }
 
