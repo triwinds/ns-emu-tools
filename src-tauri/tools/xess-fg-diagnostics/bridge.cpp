@@ -133,7 +133,11 @@ struct Gpu {
     HANDLE event = nullptr;
     uint64_t value = 0;
     Gpu(ID3D12DeviceFactory* factory, IDXGIAdapter1* adapter) {
-        hr(factory->CreateDevice(adapter,D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&device)),"D3D12 device");
+        if (factory) {
+            hr(factory->CreateDevice(adapter,D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&device)),"D3D12 device");
+        } else {
+            hr(D3D12CreateDevice(adapter,D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&device)),"D3D12 device");
+        }
         D3D12_COMMAND_QUEUE_DESC q{};
         q.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         hr(device->CreateCommandQueue(&q,IID_PPV_ARGS(&queue)),"direct queue");
@@ -486,4 +490,7 @@ extern "C" int xess_fg_run(const wchar_t* sdk,uint32_t adapterIndex,uint32_t fra
 }
 #else
 #include "game_runtime.inl"
+#ifdef NVIDIA_VFG_GAME
+#include "../../crates/streamline-fg/bridge/vfg_runtime.inl"
+#endif
 #endif

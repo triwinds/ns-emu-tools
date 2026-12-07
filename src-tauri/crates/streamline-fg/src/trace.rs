@@ -49,6 +49,7 @@ fn frame_event(name: &str) -> bool {
             | "xess_input_scale"
             | "xess_native_frame"
             | "xess_fg_frame"
+            | "vfg_frame"
             | "route_present_submitted"
             | "route_present_retired"
             | "target_fg_frame"

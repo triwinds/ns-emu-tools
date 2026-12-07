@@ -1,16 +1,19 @@
 """Build/stage three graphics packages; optionally retain Release ZIPs with --archives.
 
-Default local delivery is target/release/graphics-components/{common,nvidia,xess}.
-No publishing is performed. Existing verified components are kept as a backup.
+Default local delivery uses the fixed target/release/graphics-components directory.
+No publishing is performed.
 """
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -18,11 +21,58 @@ TAURI = ROOT / "src-tauri"
 CONTRACT = TAURI / "src/services/graphics_components"
 DELIVERY = TAURI / "target/release"
 CRATE = TAURI / "crates/streamline-fg"
+CUDA_HEADERS = (
+    "https://files.pythonhosted.org/packages/59/df/e7c3a360be4f7b93cee39271b792669baeb3846c58a4df6dfcf187a7ffab/nvidia_cuda_runtime_cu12-12.9.79-py3-none-win_amd64.whl",
+    "8e018af8fa02363876860388bd10ccb89eb9ab8fb0aa749aaf58430a9f7c4891",
+)
 
 
 def digest(path):
     with path.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def cached_wheel(url, expected):
+    path = TAURI / "target" / url.rsplit("/", 1)[-1]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file():
+        if digest(path) != expected:
+            raise SystemExit(f"Wheel hash mismatch: {path}")
+        return path
+    with tempfile.TemporaryDirectory(dir=path.parent) as temporary:
+        download = Path(temporary) / path.name
+        with urllib.request.urlopen(url, timeout=60) as source, download.open("wb") as output:
+            shutil.copyfileobj(source, output)
+        if digest(download) != expected:
+            raise SystemExit(f"Wheel hash mismatch: {url}")
+        download.replace(path)
+    return path
+
+
+def prepare_vfg_headers():
+    member = "nvidia/cuda_runtime/include/cuda.h"
+    root = TAURI / "target/vfg-cuda"
+    if not (root / member).is_file():
+        with zipfile.ZipFile(cached_wheel(*CUDA_HEADERS)) as wheel:
+            wheel.extract(member, root)
+
+
+def stage_vfg_runtime(stage):
+    manifest = json.loads((TAURI / "crates/streamline-vfg-runtime.json").read_text(encoding="utf-8"))
+    spec = manifest["wheel"]
+    runtime = stage / "vfg"
+    runtime.mkdir()
+    with zipfile.ZipFile(cached_wheel(spec["url"], spec["sha256"])) as wheel:
+        for name, expected in manifest["files"].items():
+            with wheel.open(f"nvvfx/libs/{name}") as source, (runtime / name).open("wb") as output:
+                shutil.copyfileobj(source, output)
+            if digest(runtime / name) != expected:
+                raise SystemExit(f"VFG runtime hash mismatch: {name}")
+        notices = runtime / "licenses"
+        notices.mkdir()
+        for item in wheel.namelist():
+            if ".dist-info/licenses/packaging/" in item and not item.endswith("/"):
+                (notices / item.rsplit("/", 1)[-1]).write_bytes(wheel.read(item))
 
 
 def rows(directory):
@@ -75,9 +125,10 @@ def source_archive(release):
 
 
 def build():
+    prepare_vfg_headers()
     env = {**os.environ, "RUSTFLAGS": "-C target-feature=-crt-static"}
     for features, target, binary in [
-        ("hybrid-xess-fg", CRATE / "target", True),
+        ("nvidia-vfg", CRATE / "target", True),
         ("xess-component", TAURI / "target/xess-component", False),
     ]:
         cmd = ["cargo", "build", "--locked", "--release", "--manifest-path", str(CRATE / "Cargo.toml"),
@@ -85,6 +136,48 @@ def build():
         if binary:
             cmd += ["--bin", "streamline-layer-probe"]
         subprocess.run(cmd, cwd=ROOT, env=env, check=True)
+
+
+def replace_delivery(stage, current):
+    if DELIVERY.resolve() != DELIVERY or current.resolve() != DELIVERY / "graphics-components":
+        raise SystemExit("Unsafe component destination")
+    if current.is_symlink() or current.is_junction():
+        raise SystemExit("Unsafe component destination")
+    scratch = DELIVERY.parent
+    if stage.resolve() != stage or stage.parent.parent != scratch:
+        raise SystemExit("Unsafe component staging directory")
+    if not current.exists():
+        stage.rename(current)
+        return
+    if not current.is_dir():
+        raise SystemExit("Component destination must be a directory")
+    for path in current.rglob("*"):
+        if path.is_symlink() or path.is_junction():
+            raise SystemExit("Linked component member")
+
+    rollback = Path(tempfile.mkdtemp(prefix=".graphics-rollback-", dir=scratch))
+    if rollback.resolve().parent != scratch:
+        raise SystemExit("Unsafe component rollback directory")
+    previous = rollback / current.name
+    try:
+        current.rename(previous)
+    except OSError:
+        rollback.rmdir()
+        raise
+    try:
+        stage.rename(current)
+    except OSError:
+        try:
+            previous.rename(current)
+        except OSError as error:
+            raise RuntimeError(f"Could not restore the previous component delivery from {previous}") from error
+        rollback.rmdir()
+        raise
+
+    try:
+        shutil.rmtree(rollback)
+    except OSError as error:
+        print(f"Could not remove the temporary component backup at {rollback}: {error}", file=sys.stderr)
 
 
 def main():
@@ -107,8 +200,9 @@ def main():
     xess_manifest = json.loads((CONTRACT / "xess-package.json").read_text(encoding="utf-8"))
     own = {"streamline-layer-probe.exe", "graphics-launcher.exe", "streamline_probe_layer.dll", "nvngx.dll",
            "LICENSE-Layer.txt", "README-LAYER.txt", "xess-component.exe", "xess-layer.dll"}
-    with tempfile.TemporaryDirectory(prefix=".graphics-stage-", dir=DELIVERY) as temporary:
-        stage = Path(temporary)
+    with tempfile.TemporaryDirectory(prefix=".graphics-stage-", dir=DELIVERY.parent) as temporary:
+        stage = Path(temporary) / "graphics-components"
+        stage.mkdir()
         for kind in ["common", "nvidia", "xess"]:
             (stage / kind).mkdir()
         sources = {
@@ -126,6 +220,8 @@ def main():
                 raise SystemExit(f"Incorrect layer build: {name}")
         if b"NS_EMU_FIXED_RUNTIME_V1" in sources["xess-layer.dll"].read_bytes():
             raise SystemExit("Refusing NVIDIA layer in the independent XeSS route")
+        if b"NS_EMU_NVIDIA_VFG_V4" in sources["streamline_probe_layer.dll"].read_bytes():
+            stage_vfg_runtime(stage)
         bridge_contract = (TAURI / "crates/streamline-nr-contract.rs").read_text(encoding="utf-8")
         if f'pub const BRIDGE: &str = "{digest(sources["nvngx.dll"])}";' not in bridge_contract:
             raise SystemExit("NR bridge changed; revalidate before packaging")
@@ -156,39 +252,23 @@ def main():
         for kind in ["common", "nvidia", "xess"]:
             files = rows(stage / kind)
             version = f"graphics-{kind}-{identity(files)}"
-            # ZIP bytes are deterministic. Only --archives retains distribution archives.
-            path = stage / (version + ".zip")
-            archive(path, stage / kind)
+            # Keep the local delivery directory free of archive files.
+            asset_name = version + ".zip"
+            content = io.BytesIO()
+            archive(content, stage / kind)
+            checksum = hashlib.sha256(content.getbuffer()).hexdigest()
             distribution[kind] = {"version": version, "files": files, "download": {
-                "name": path.name, "sha256": digest(path),
-                "url": f"https://github.com/triwinds/ns-emu-tools-runtimes/releases/download/{version}/{path.name}"}}
+                "name": asset_name, "sha256": checksum,
+                "url": f"https://github.com/triwinds/ns-emu-tools-runtimes/releases/download/{version}/{asset_name}"}}
             if args.archives:
                 release = TAURI / "target/graphics-release" / version
                 release.mkdir(parents=True, exist_ok=True)
-                dest = release / path.name
-                if dest.exists() and digest(dest) != digest(path):
+                dest = release / asset_name
+                if dest.exists() and digest(dest) != checksum:
                     raise SystemExit(f"Immutable archive already exists with different bytes: {dest}")
-                shutil.copyfile(path, dest)
-            path.unlink()
+                dest.write_bytes(content.getbuffer())
         write_json(stage / "distribution.json", distribution)
-        backup = None
-        if current.exists():
-            # Never delete an existing delivery. Reject links; preserve the complete old directory.
-            if current.resolve().parent != DELIVERY.resolve() or current.is_symlink() or current.is_junction():
-                raise SystemExit("Unsafe component destination")
-            for path in current.rglob("*"):
-                if path.is_symlink() or path.is_junction():
-                    raise SystemExit("Linked component member")
-            import uuid
-            backup = DELIVERY / ("graphics-components.previous-" + uuid.uuid4().hex)
-            current.rename(backup)
-        try:
-            stage.rename(current)
-        except OSError:
-            if backup is not None:
-                backup.rename(current)
-            raise
-        stage.mkdir()  # TemporaryDirectory keeps ownership of an empty directory.
+        replace_delivery(stage, current)
         write_json(CONTRACT / "graphics-distribution.json", distribution)
         write_json(CONTRACT / "streamline-package.json", nvidia_package)
         write_json(CONTRACT / "xess-package.json", xess_package)

@@ -84,12 +84,19 @@ export interface NrOptions {
 }
 export interface SrOptions { autoExposure: boolean; exposure: number }
 export interface FgOptions {
-  backend?: 'dlss' | 'xess'
+  backend?: 'dlss' | 'xess' | 'vfg'
   mode: 'fixed' | 'dynamic'
   multiplier: number
   targetFps: number
   reflex: 'low_latency' | 'boost'
   inputFps: number
+}
+export interface VfgOptions {
+  quality: 'low' | 'medium' | 'high'
+  automaticShotDetection: boolean
+}
+export function vfgOptions(value?: VfgOptions): VfgOptions {
+  return { quality: 'medium', automaticShotDetection: true, ...value }
 }
 export interface OpticalFlowOptions {
   quality: 'quality' | 'balanced' | 'performance'
@@ -101,12 +108,13 @@ export interface OpticalFlowOptions {
 export function opticalFlowOptions(value?: OpticalFlowOptions): OpticalFlowOptions {
   return { quality: 'balanced', temporalHints: true, staticGuard: true, edgeProtection: true, edgeThreshold: 2, ...value }
 }
-export interface GraphicsAdvanced { nr: NrOptions; sr: SrOptions; fg: FgOptions; opticalFlow?: OpticalFlowOptions }
+export interface GraphicsAdvanced { nr: NrOptions; sr: SrOptions; fg: FgOptions; vfg?: VfgOptions; opticalFlow?: OpticalFlowOptions }
 export function graphicsAdvanced(value?: GraphicsAdvanced): GraphicsAdvanced {
   return {
     opticalFlow: opticalFlowOptions(value?.opticalFlow),
     nr: { style: 'a', globalTone: null, localTone: null, localStructure: null, skinStructure: 0, autoMask: false, ...value?.nr, look: cloneNrLook(value?.nr?.look), secondPass: cloneNrSecondPass(value?.nr?.secondPass) },
     sr: { autoExposure: true, exposure: 100, ...value?.sr },
     fg: { backend: 'dlss' as const, mode: 'fixed', multiplier: 2, targetFps: 0, reflex: 'low_latency', inputFps: 0, ...value?.fg },
+    vfg: vfgOptions(value?.vfg),
   }
 }

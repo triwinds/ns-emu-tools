@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { liveStreamlineFg, type FgLive, type FgSample } from '@/utils/streamlineFg'
-import { fgEngineNeedsRestart, type GraphicsEngine } from '@/utils/graphicsPipeline'
-const props = defineProps<{ executable: string; expectedFgBackend?: GraphicsEngine }>()
+import { fgEngineNeedsRestart, type FgEngine } from '@/utils/graphicsPipeline'
+const props = defineProps<{ executable: string; expectedFgBackend?: FgEngine }>()
 const emit = defineEmits<{ status: [value: FgLive] }>()
 const live = ref<FgLive>({ connected: false })
 const error = ref('')
@@ -27,6 +27,17 @@ const samples = computed(() => live.value.samples ?? [])
 const current = computed(() => samples.value[samples.value.length - 1])
 const inspected = computed(() => selected.value === null ? current.value : samples.value[selected.value])
 const number = (value: number | null | undefined) => value == null ? '—' : value.toFixed(1)
+const vfgBudgetWarning = computed(() => {
+  const session = live.value
+  if (!session.connected || !session.fresh || !session.requested || session.fg?.backend !== 'vfg'
+    || session.fg.state !== 'original_only_observed') return ''
+  const budget = session.fg.vfgBudget
+  if (budget?.reason === 'model_over_budget') {
+    return `VFG 补帧耗时约 ${number(budget.modelMs)} ms，可用时间约 ${number(budget.budgetMs)} ms。连续超时，当前只显示原始帧。`
+  }
+  if (budget?.reason === 'input_late') return '画面送达 VFG 模型前已连续超过补帧时限，当前只显示原始帧。'
+  return ''
+})
 const state = computed(() => {
   if (!live.value.connected) {
     if (!live.value.launchState) return '未连接'
@@ -34,6 +45,13 @@ const state = computed(() => {
   }
   if (pending.value || sending.value) return '正在应用设置'
   if (!live.value.requested) return 'FG 已关闭'
+  if (live.value.fg?.backend === 'vfg') {
+    if (live.value.fg.state === 'failed') return 'NVIDIA VFG 启动或运行失败，显示原始帧'
+    if (!live.value.fresh) return '等待游戏画面'
+    if (live.value.fg.state === 'generated_observed') return 'NVIDIA VFG 正在补帧 · 2×'
+    if (vfgBudgetWarning.value) return 'NVIDIA VFG 已启用'
+    return 'NVIDIA VFG 已启用，正在显示原始帧'
+  }
   if (!live.value.fresh) return '等待游戏画面'
   if (live.value.active && live.value.fg?.backend === 'xess') return 'XeSS FG 正在运行 · 2× · DLSS 重建可独立开关'
   if (live.value.active && live.value.fg?.dynamicFallback) return `FG 正在运行 · ${live.value.fg.dynamicTargetMet ? '已达到目标，暂不插帧' : `自动调节 ${live.value.fg.options?.multiplier ?? 2}×`} · 目标 ${live.value.fg.dynamicTargetFps ?? '—'} FPS（当前运行库不支持原生动态模式）`
@@ -112,13 +130,21 @@ onBeforeUnmount(() => { disposed = true; generation++; clearTimeout(timer); resi
       <v-switch
         :model-value="pending || sending ? desired : !!live.requested"
         :disabled="!live.connected || !!pending || sending || backendMismatch"
-        :label="`${live.fg?.backend === 'xess' ? 'XeSS' : 'DLSS'} FG（本次）`"
+        :label="`${live.fg?.backend === 'vfg' ? 'NVIDIA VFG' : live.fg?.backend === 'xess' ? 'XeSS FG' : 'DLSS FG'}（本次）`"
         color="secondary"
         hide-details
         density="compact"
         @update:model-value="toggle"
       />
     </div>
+    <v-alert
+      v-if="vfgBudgetWarning"
+      type="warning"
+      variant="tonal"
+      density="compact"
+      title="VFG 性能不足"
+      :text="vfgBudgetWarning"
+    />
     <p
       v-if="error || live.launchState === 'failed'"
       class="live-error"

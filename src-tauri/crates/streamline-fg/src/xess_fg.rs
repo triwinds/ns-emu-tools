@@ -45,6 +45,52 @@ extern "C" {
     fn xess_fg_shadow_sync(shadow: *mut c_void, owner: *mut c_void);
     fn xess_fg_shadow_destroy(shadow: *mut c_void);
 }
+#[cfg(feature = "nvidia-vfg")]
+#[derive(Default)]
+#[repr(C)]
+struct VfgStatus {
+    revision: u64,
+    mode: u32,
+    shot_detection: u32,
+    settings_rejected: u32,
+    budget_reason: u32,
+    model_us: u32,
+    budget_us: u32,
+}
+
+#[cfg(feature = "nvidia-vfg")]
+extern "C" {
+    fn vfg_game_create(
+        runtime: *const u16,
+        window: *mut c_void,
+        luid: *const u8,
+        width: u32,
+        height: u32,
+        model_mode: u32,
+        automatic_shot_detection: u32,
+        callback: unsafe extern "C" fn(*const c_char),
+        out: *mut *mut c_void,
+        color: *mut isize,
+        fence: *mut isize,
+    ) -> i32;
+    fn vfg_game_present(
+        runtime: *mut c_void,
+        ready: u64,
+        released: u64,
+        enabled: u32,
+        frames: *mut u32,
+        result: *mut i32,
+    ) -> i32;
+    fn vfg_game_update(
+        runtime: *mut c_void,
+        revision: u64,
+        mode: u32,
+        shot_detection: u32,
+        status: *mut VfgStatus,
+    );
+    fn vfg_game_wait(runtime: *mut c_void) -> i32;
+    fn vfg_game_destroy(runtime: *mut c_void);
+}
 pub(super) fn enabled() -> bool {
     if crate::dual_fg_enabled() {
         return false;
@@ -60,14 +106,25 @@ pub(super) fn requested() -> bool {
 }
 fn failure(stage: &str, error: impl std::fmt::Display) {
     trace::event!(
-        "xess_fg_failure",
+        if crate::vfg_selected() {
+            "vfg_failure"
+        } else {
+            "xess_fg_failure"
+        },
         json!({"stage":stage,"error":error.to_string()})
     );
 }
 unsafe extern "C" fn sdk_log(message: *const c_char) {
     let text = CStr::from_ptr(message).to_string_lossy();
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-        trace::event!("xess_fg_runtime", value);
+        trace::event!(
+            if crate::vfg_selected() {
+                "vfg_runtime"
+            } else {
+                "xess_fg_runtime"
+            },
+            value
+        );
     }
 }
 static PINNED: OnceLock<Vec<File>> = OnceLock::new();
@@ -350,6 +407,7 @@ struct Chain {
     surface: vk::SurfaceKHR,
     usage: vk::ImageUsageFlags,
     renderer: Option<Renderer>,
+    prepare_failed: bool,
 }
 static CHAINS: OnceLock<Mutex<HashMap<u64, Arc<Mutex<Chain>>>>> = OnceLock::new();
 fn chains() -> std::sync::MutexGuard<'static, HashMap<u64, Arc<Mutex<Chain>>>> {
@@ -383,6 +441,7 @@ pub(super) fn swapchain_created(
             surface: info.surface,
             usage: info.image_usage,
             renderer: None,
+            prepare_failed: false,
         })),
     );
 }
@@ -432,8 +491,8 @@ pub(super) unsafe fn drain_dual(swap: vk::SwapchainKHR) -> Result<()> {
     let record = chains().get(&swap.as_raw()).cloned();
     if let Some(record) = record {
         if let Some(renderer) = record.lock().unwrap().renderer.as_ref() {
-            if xess_fg_game_wait(renderer.runtime) != 0 {
-                return Err("XeSS frame retirement failed".into());
+            if (renderer.wait)(renderer.runtime) != 0 {
+                return Err("native frame retirement failed".into());
             }
         }
     }
@@ -461,7 +520,7 @@ pub(super) unsafe extern "system" fn dual_present(
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
     let next: vk::PFN_vkQueuePresentKHR = std::mem::transmute(next);
-    if crate::xess_output() {
+    if crate::native_fg_output() {
         return present(d, queue, info, next);
     }
     if !info.is_null() {
@@ -551,11 +610,22 @@ pub(super) unsafe fn present(
     if chain.size.width < 64 || chain.size.height < 64 {
         return next(queue, info);
     }
+    if chain.prepare_failed {
+        return next(queue, info);
+    }
     if chain.renderer.is_none() {
         match Renderer::new(&chain, swap) {
             Ok(r) => chain.renderer = Some(r),
             Err(e) => {
-                failure("prepare", e);
+                failure("prepare", &e);
+                #[cfg(feature = "nvidia-vfg")]
+                if crate::vfg_selected() {
+                    chain.prepare_failed = true;
+                    *HYBRID_STATUS.lock().unwrap() = Some(
+                        json!({"backend":"vfg","state":"failed","error":e.to_string(),"maximumGenerated":1}),
+                    );
+                    return queue_sync::native(d.handle, || next(queue, info));
+                }
                 std::process::abort();
             }
         }
@@ -593,18 +663,69 @@ pub(super) unsafe fn present(
         for _ in 0..stats.0.saturating_sub(native_base) {
             crate::live::native();
         }
-        *HYBRID_STATUS.lock().unwrap() = Some(
-            json!({"backend":"xess","state":if on && stats.0 > 1 {"generated_observed"} else if on {"original_only_observed"} else {"off"},
-            "generationObserved":on && stats.0 > 1,"requested":on,"suspended":false,"sdkPresented":stats.0,"maximumGenerated":1,
-            "guidance":"zero_motion_fixed_depth","fixedDepth":0.5,"motion":"zero","reflexEnabled":false,"xellEnabled":true,"fgResult":stats.1}),
-        );
+        let vfg = crate::vfg_selected();
+        let status = json!({
+            "backend":if vfg {"vfg"} else {"xess"},
+            "state":if stats.1 != 0 && vfg {"failed"} else if on && stats.0 > 1 {"generated_observed"} else if on {"original_only_observed"} else {"off"},
+            "generationObserved":on && stats.0 > 1,"requested":on,"suspended":false,
+            "sdkPresented":stats.0,"maximumGenerated":1,
+            "guidance":if vfg {"video_frame_pair"} else {"zero_motion_fixed_depth"},
+            "fixedDepth":if vfg {None} else {Some(0.5)},
+            "motion":if vfg {"video"} else {"zero"},
+            "reflexEnabled":false,"xellEnabled":!vfg,"fgResult":stats.1
+        });
+        #[cfg(feature = "nvidia-vfg")]
+        let status = if vfg {
+            use crate::advanced_settings::{VfgOptions, VfgQuality};
+            let (requested, revision) = crate::live::vfg_requested();
+            let mut runtime = VfgStatus::default();
+            vfg_game_update(
+                renderer.runtime,
+                revision,
+                requested.quality.sdk_mode(),
+                u32::from(requested.automatic_shot_detection),
+                &mut runtime,
+            );
+            let mut status = status;
+            status["vfgOptions"] = json!(VfgOptions {
+                quality: match runtime.mode {
+                    0 => VfgQuality::Low,
+                    2 => VfgQuality::High,
+                    _ => VfgQuality::Medium,
+                },
+                automatic_shot_detection: runtime.shot_detection != 0,
+            });
+            status["vfgRevision"] = json!(runtime.revision);
+            status["vfgSettingsRejected"] = json!(runtime.settings_rejected != 0);
+            if on && stats.1 == 0 {
+                match runtime.budget_reason {
+                    1 => {
+                        status["vfgBudget"] = json!({
+                            "reason": "model_over_budget",
+                            "modelMs": f64::from(runtime.model_us) / 1000.0,
+                            "budgetMs": f64::from(runtime.budget_us) / 1000.0,
+                        });
+                    }
+                    2 => status["vfgBudget"] = json!({"reason": "input_late"}),
+                    _ => {}
+                }
+            }
+            status
+        } else {
+            status
+        };
+        *HYBRID_STATUS.lock().unwrap() = Some(status);
     }
     #[cfg(feature = "xess-native-aa")]
     if let Some(aa) = aa {
         aa.record(result, started.elapsed().as_micros());
     }
     trace::event!(
-        "xess_fg_frame",
+        if crate::vfg_selected() {
+            "vfg_frame"
+        } else {
+            "xess_fg_frame"
+        },
         json!({"frame":renderer.frame,"enabled":on,"frames_queued":stats.0,"fg_result":stats.1,"zero_motion":true,"fixed_depth":0.5,"processing_cpu_us":started.elapsed().as_micros(),"xess_cpu_us":xess_cpu_us,"bookkeeping_cpu_us":bookkeeping_cpu_us,"native_result":result.as_raw()})
     );
     result
@@ -613,6 +734,9 @@ struct Renderer {
     device: ash::Device,
     owner: vk::Device,
     runtime: *mut c_void,
+    present: unsafe extern "C" fn(*mut c_void, u64, u64, u32, *mut u32, *mut i32) -> i32,
+    wait: unsafe extern "C" fn(*mut c_void) -> i32,
+    destroy: unsafe extern "C" fn(*mut c_void),
     image: vk::Image,
     memory: vk::DeviceMemory,
     semaphore: vk::Semaphore,
@@ -638,7 +762,7 @@ impl Renderer {
             return Err("game surface transfer source unsupported".into());
         }
         if ![vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM].contains(&chain.format) {
-            return Err("XeSS FG test currently requires SDR UNORM RGBA/BGRA".into());
+            return Err("native frame generation requires an SDR UNORM RGBA/BGRA swapchain".into());
         }
         let parent = instance(chain.d.physical).ok_or("missing parent instance")?;
         let instance = ash::Instance::load_with(
@@ -674,11 +798,13 @@ impl Renderer {
         if ids.device_luid_valid == 0 {
             return Err("Vulkan adapter has no valid D3D12 LUID".into());
         }
-        let (sdk, agility) = paths()?;
         let mut r = Self {
             device,
             owner: d.handle,
             runtime: std::ptr::null_mut(),
+            present: xess_fg_game_present,
+            wait: xess_fg_game_wait,
+            destroy: xess_fg_game_destroy,
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
             semaphore: vk::Semaphore::null(),
@@ -701,27 +827,57 @@ impl Renderer {
             r.overlay =
                 xess_fg_overlay_window(surface.owner as *mut c_void, &mut overlay_hwnd) as isize;
             if r.overlay == 0 {
-                return Err("XeSS overlay creation failed".into());
+                return Err("frame generation display window creation failed".into());
             }
         }
         let (mut color, mut fence) = (0isize, 0isize);
-        if xess_fg_game_create(
-            sdk.as_ptr(),
-            agility.as_ptr(),
-            if r.overlay != 0 {
-                overlay_hwnd
-            } else {
-                surface.owner
-            } as *mut c_void,
-            ids.device_luid.as_ptr(),
-            size.width,
-            size.height,
-            sdk_log,
-            &mut r.runtime,
-            &mut color,
-            &mut fence,
-        ) != 0
-        {
+        let window = if r.overlay != 0 {
+            overlay_hwnd
+        } else {
+            surface.owner
+        } as *mut c_void;
+        let created = if crate::vfg_selected() {
+            #[cfg(feature = "nvidia-vfg")]
+            {
+                use std::os::windows::ffi::OsStrExt;
+                let path = std::env::var_os("NS_EMU_VFG_RUNTIME").ok_or("missing VFG runtime")?;
+                let path: Vec<_> = path.encode_wide().chain(Some(0)).collect();
+                let options = crate::live::initial_vfg();
+                r.present = vfg_game_present;
+                r.wait = vfg_game_wait;
+                r.destroy = vfg_game_destroy;
+                vfg_game_create(
+                    path.as_ptr(),
+                    window,
+                    ids.device_luid.as_ptr(),
+                    size.width,
+                    size.height,
+                    options.quality.sdk_mode(),
+                    u32::from(options.automatic_shot_detection),
+                    sdk_log,
+                    &mut r.runtime,
+                    &mut color,
+                    &mut fence,
+                )
+            }
+            #[cfg(not(feature = "nvidia-vfg"))]
+            unreachable!("VFG runtime cannot be selected without its bridge");
+        } else {
+            let (sdk, agility) = paths()?;
+            xess_fg_game_create(
+                sdk.as_ptr(),
+                agility.as_ptr(),
+                window,
+                ids.device_luid.as_ptr(),
+                size.width,
+                size.height,
+                sdk_log,
+                &mut r.runtime,
+                &mut color,
+                &mut fence,
+            )
+        };
+        if created != 0 {
             return Err("D3D12 game FG initialization failed".into());
         }
         let d = &r.device;
@@ -986,7 +1142,7 @@ impl Renderer {
         // D3D12 waits for this Vulkan signal on the GPU. Keep the CPU free to
         // record its copy/tag work; the next command-buffer reuse retires it.
         let (mut count, mut result) = (0, 0);
-        if xess_fg_game_present(
+        if (self.present)(
             self.runtime,
             self.frame * 2 + 1,
             self.frame * 2 + 2,
@@ -995,7 +1151,7 @@ impl Renderer {
             &mut result,
         ) != 0
         {
-            return Err("game XeSS FG present failed".into());
+            return Err("native frame generation present failed".into());
         }
         self.initialized = true;
         self.frame += 1;
@@ -1019,7 +1175,7 @@ impl Drop for Renderer {
             }
             // The final D3D12 read can outlive the Vulkan copy now that frames
             // overlap. Drain it before freeing the imported image/fence memory.
-            if !self.runtime.is_null() && xess_fg_game_wait(self.runtime) != 0 {
+            if !self.runtime.is_null() && (self.wait)(self.runtime) != 0 {
                 std::process::abort();
             }
             self.device.destroy_fence(self.fence, None);
@@ -1028,7 +1184,7 @@ impl Drop for Renderer {
             self.device.destroy_image(self.image, None);
             self.device.free_memory(self.memory, None);
             if !self.runtime.is_null() {
-                xess_fg_game_destroy(self.runtime);
+                (self.destroy)(self.runtime);
             }
             if self.overlay != 0 {
                 xess_fg_overlay_destroy(self.overlay as *mut c_void);

@@ -141,16 +141,31 @@ fn xess_fg_sdk() {
     println!("cargo:rerun-if-changed={manifest_path}");
     println!("cargo:rerun-if-changed=../../tools/xess-fg-diagnostics/bridge.cpp");
     println!("cargo:rerun-if-changed=../../tools/xess-fg-diagnostics/game_runtime.inl");
-    cc::Build::new()
+    let mut bridge = cc::Build::new();
+    bridge
         .cpp(true)
         .std("c++17")
         .flag("/EHsc")
         .flag("/permissive-")
         .define("XESS_FG_GAME", "1")
-        .include(frozen)
+        .include(&frozen)
         .file("../../tools/xess-fg-diagnostics/bridge.cpp")
-        .warnings_into_errors(true)
-        .compile("xess_fg_game");
+        .warnings_into_errors(true);
+    if env::var_os("CARGO_FEATURE_NVIDIA_VFG").is_some() {
+        let cuda = PathBuf::from("../../target/vfg-cuda/nvidia/cuda_runtime/include/cuda.h");
+        println!("cargo:rerun-if-changed={}", cuda.display());
+        println!("cargo:rerun-if-changed=bridge/vfg_runtime.inl");
+        let bytes = fs::read(&cuda)
+            .expect("prepare the NVIDIA VFG build inputs with graphics-components/package.py");
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&bytes)),
+            "fda3285d055a9f05e40cd76352f9f073d0ab45d42fb5bb0db4bb33b0df506d28",
+            "CUDA header mismatch"
+        );
+        fs::write(frozen.join("cuda.h"), bytes).unwrap();
+        bridge.flag("/utf-8").define("NVIDIA_VFG_GAME", "1");
+    }
+    bridge.compile("xess_fg_game");
     for library in ["d3d12", "dxgi", "dxguid", "user32"] {
         println!("cargo:rustc-link-lib={library}");
     }

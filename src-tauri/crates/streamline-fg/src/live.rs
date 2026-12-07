@@ -24,6 +24,30 @@ fn initial_advanced() -> AdvancedSettings {
 fn fg_options() -> &'static Mutex<FgOptions> {
     FG_OPTIONS.get_or_init(|| Mutex::new(initial_advanced().fg))
 }
+#[cfg(feature = "nvidia-vfg")]
+pub(crate) fn initial_vfg() -> crate::advanced_settings::VfgOptions {
+    initial_advanced().vfg
+}
+#[cfg(feature = "nvidia-vfg")]
+type VfgControl = (crate::advanced_settings::VfgOptions, u64);
+#[cfg(feature = "nvidia-vfg")]
+fn vfg_control() -> &'static Mutex<VfgControl> {
+    static VFG: OnceLock<Mutex<VfgControl>> = OnceLock::new();
+    VFG.get_or_init(|| Mutex::new((initial_vfg(), 0)))
+}
+#[cfg(feature = "nvidia-vfg")]
+pub(crate) fn vfg_requested() -> VfgControl {
+    *vfg_control().lock().unwrap()
+}
+#[cfg(feature = "nvidia-vfg")]
+fn apply_vfg_control(control: &mut VfgControl, value: &Value) {
+    let Some(revision) = value["vfgRevision"].as_u64().filter(|r| *r > control.1) else {
+        return;
+    };
+    if let Ok(options) = serde_json::from_value(value["vfgOptions"].clone()) {
+        *control = (options, revision);
+    }
+}
 static APP: AtomicU64 = AtomicU64::new(0);
 static NATIVE: AtomicU64 = AtomicU64::new(0);
 static LAST: Mutex<Option<(Instant, bool, String, u64)>> = Mutex::new(None);
@@ -285,6 +309,10 @@ fn worker(dir: std::path::PathBuf) {
                     apply_sr_control(&mut sr_control().lock().unwrap(), &v);
                     apply_nr_control(&mut nr_control().lock().unwrap(), &v);
                     apply_input_control(&mut input_control().lock().unwrap(), &v);
+                    #[cfg(feature = "nvidia-vfg")]
+                    if crate::vfg_selected() {
+                        apply_vfg_control(&mut vfg_control().lock().unwrap(), &v);
+                    }
                     sr_requested().0 != 0
                         || CONTROL.lock().unwrap().0
                         || nr_requested().0.enabled
@@ -317,7 +345,8 @@ fn worker(dir: std::path::PathBuf) {
             let status = json!({"srPresetSupported":true,"srScaleSupported":true,"srScaleBasis":"source_output","srLiveSupported":crate::target_sr::available(),"sr":SR.lock().unwrap().clone(),"protocol":1,"updatedAt":now,"fresh":fresh,"requested":control.0,"revision":control.1,"appliedRevision":applied,"active":active && fresh,"reason":if fresh {reason} else {"waiting".into()},"samples":samples});
             let mut status = status;
             status["advancedSettingsSupported"] = json!(true);
-            status["fgBackendSwitchSupported"] = json!(crate::dual_fg_enabled());
+            status["fgBackendSwitchSupported"] = json!(crate::fg_backend_switch_supported());
+            status["vfgLiveSettingsSupported"] = json!(crate::vfg_selected());
             status["opticalFlowSettingsSupported"] = json!(true);
             status["opticalFlow"] = OPTICAL_FLOW.lock().unwrap().clone().unwrap_or(Value::Null);
             status["inputScalingSupported"] = json!(true);
@@ -388,7 +417,7 @@ fn apply_control(control: &mut (bool, u64), v: &Value) {
     }
 }
 fn apply_fg_control(control: &mut (bool, u64), options: &mut FgOptions, v: &Value) {
-    apply_fg_control_with_switch(control, options, v, crate::dual_fg_enabled());
+    apply_fg_control_with_switch(control, options, v, crate::fg_backend_switch_supported());
 }
 fn apply_fg_control_with_switch(
     control: &mut (bool, u64),
@@ -410,7 +439,10 @@ fn apply_fg_control_with_switch(
             Err(_) => return,
         },
     };
-    if next.backend != options.backend && !switchable {
+    use crate::advanced_settings::FgBackend::Vfg;
+    if next.backend != options.backend
+        && (!switchable || next.backend == Vfg || options.backend == Vfg)
+    {
         return;
     }
     apply_control(control, v);

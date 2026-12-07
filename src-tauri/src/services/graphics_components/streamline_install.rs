@@ -143,6 +143,42 @@ fn legacy_at(base: &Path, exe: &Path) -> Result<Option<(PathBuf, Package)>, Stri
 pub(super) fn installed_package(exe: &Path) -> Result<Package, String> {
     selected_at(&root(), exe).map(|(_, p)| p)
 }
+
+pub(super) fn vfg_runtime() -> Result<PathBuf, String> {
+    if !cfg!(all(windows, target_arch = "x86_64")) {
+        return Err("NVIDIA VFG 需要 Windows x64".into());
+    }
+    let dir = super::distribution::bundled("vfg")?;
+    super::runtime_package::safe_path(&dir)?;
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../../../crates/streamline-vfg-runtime.json"))
+            .map_err(|e| e.to_string())?;
+    let files = manifest["files"].as_object().ok_or("VFG 运行库清单无效")?;
+    for name in files.keys() {
+        plain(&dir.join(name), false)
+            .map_err(|_| format!("VFG 运行库缺少 {name}，请补齐 graphics-components/vfg"))?;
+    }
+    Ok(dir)
+}
+
+pub(super) fn vfg_component(exe: &Path) -> bool {
+    let Ok((installed, package)) = selected_at(&root(), exe) else {
+        return false;
+    };
+    let programs = match &package.common_version {
+        Some(version) => match super::distribution::programs(version) {
+            Ok((dir, _)) => dir,
+            Err(_) => return false,
+        },
+        None => installed,
+    };
+    let marker = crate::config::advanced_settings::VFG_MARKER;
+    fs::read(programs.join("streamline_probe_layer.dll")).is_ok_and(|bytes| {
+        bytes
+            .windows(marker.len())
+            .any(|candidate| candidate == marker)
+    })
+}
 /// Preset metadata must not report the embedded fallback as an installed build.
 pub(super) fn verified_preset_package(exe: &Path) -> Result<Package, String> {
     verified_preset_package_at(&root(), exe)
@@ -598,12 +634,29 @@ pub fn launch(
             }
         }
     }
-    let advanced = graphics_settings.streamline_advanced;
+    let mut advanced = graphics_settings.streamline_advanced;
     let hybrid = advanced.fg.backend == crate::config::advanced_settings::FgBackend::Xess;
+    let vfg = advanced.fg.backend == crate::config::advanced_settings::FgBackend::Vfg;
+    if !vfg {
+        advanced.vfg = Default::default();
+    }
     let layer_bytes =
         fs::read(programs.join("streamline_probe_layer.dll")).map_err(|e| e.to_string())?;
+    let vfg_runtime = if vfg {
+        let marker = crate::config::advanced_settings::VFG_MARKER;
+        if gpu.fg_max_multiplier < 2 {
+            return Err("NVIDIA VFG 需要 GeForce RTX 40／50 系列".into());
+        }
+        if !layer_bytes.windows(marker.len()).any(|v| v == marker) {
+            return Err("已安装的图形组件不支持 NVIDIA VFG，请重新安装本地组件".into());
+        }
+        Some(vfg_runtime()?)
+    } else {
+        None
+    };
     let switch_marker = b"NS_EMU_FG_SWITCH_V1";
-    let switch_capable = gpu.fg_max_multiplier >= 2
+    let switch_capable = !vfg
+        && gpu.fg_max_multiplier >= 2
         && layer_bytes
             .windows(switch_marker.len())
             .any(|v| v == switch_marker);
@@ -816,6 +869,9 @@ pub fn launch(
         .arg(stage.path().join("run"));
     if let Some(runtime) = hybrid_runtime {
         cmd.arg("--xess-runtime").arg(runtime);
+    }
+    if let Some(runtime) = vfg_runtime {
+        cmd.arg("--vfg-runtime").arg(runtime);
     }
     if fg_switchable {
         cmd.arg("--fg-switchable");
@@ -1378,6 +1434,7 @@ pub fn live(
         || advanced.nr.is_some()
         || advanced.sr.is_some()
         || advanced.fg.is_some()
+        || advanced.vfg.is_some()
         || input_sizing.is_some()
     {
         if !connected {
@@ -1399,12 +1456,10 @@ pub fn live(
         }
         if let Some(fg) = advanced.fg {
             let current = v["fg"]["backend"].as_str().unwrap_or("dlss");
-            let wanted = if fg.backend == crate::config::advanced_settings::FgBackend::Xess {
-                "xess"
-            } else {
-                "dlss"
-            };
-            if current != wanted && v["fgBackendSwitchSupported"] != true {
+            let wanted = fg.backend.as_str();
+            if current != wanted
+                && (current == "vfg" || wanted == "vfg" || v["fgBackendSwitchSupported"] != true)
+            {
                 return Err("切换帧生成引擎需要重新启动游戏；设置已保存供下次启动使用".into());
             }
             if enabled.is_none() {
@@ -1428,6 +1483,20 @@ pub fn live(
                 return Err("SR 配置更新必须同时指定重建方式".into());
             }
             control["srOptions"] = serde_json::to_value(sr).map_err(|e| e.to_string())?;
+        }
+        if let Some(vfg) = advanced.vfg {
+            if v["vfgLiveSettingsSupported"] != true {
+                return Err("当前会话不支持实时调整 VFG 设置，请更新组件并重新启动模拟器".into());
+            }
+            let revision = now.max(
+                control["vfgRevision"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_add(1),
+            );
+            control["vfgOptions"] = serde_json::to_value(vfg).map_err(|e| e.to_string())?;
+            control["vfgRevision"] = revision.into();
+            v["sentVfgRevision"] = revision.into();
         }
         if let Some(nr) = advanced.nr {
             if !nr.look.scope.is_default() && v["nrLookScopeSupported"] != true {

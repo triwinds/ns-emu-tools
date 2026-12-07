@@ -5,7 +5,7 @@ fn hybrid_enabled() -> bool {
     false
 }
 #[cfg(all(windows, feature = "sdk-bridge"))]
-fn xess_output() -> bool {
+fn native_fg_output() -> bool {
     false
 }
 #[cfg(windows)]

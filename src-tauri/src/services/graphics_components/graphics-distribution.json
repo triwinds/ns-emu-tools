@@ -1,11 +1,11 @@
 {
   "schemaVersion": 2,
   "common": {
-    "version": "graphics-common-eb2386a617e9af8c",
+    "version": "graphics-common-6348434b9e357b29",
     "files": [
       {
         "name": "graphics-launcher.exe",
-        "sha256": "e14e01dcdc9c9ee4f367cf92294e6094dfe13506976031d8497caffa61bda3e6"
+        "sha256": "ce698b3b9547a616f498a80cdc30d5302548bd93cd175b4d257fbd16fa9db82d"
       },
       {
         "name": "LICENSE.txt",
@@ -17,17 +17,17 @@
       },
       {
         "name": "streamline_probe_layer.dll",
-        "sha256": "8fcd9d2642e245eeb2b230e153fc0e91800ea7497e4b3e654a4456815641ce57"
+        "sha256": "6eaf798f17ff7f81cb8a725a08553ef3dda66cf2b3041c5f92c4ad6c32007db1"
       },
       {
         "name": "xess-layer.dll",
-        "sha256": "92e8701be81dd78ad0cb2973f9dfbaf9e6ec80508967edf88e5a188757671193"
+        "sha256": "d420b9fa45ca1d96d47cd3333b26c0dc05117acd8cb2b442b0b7ad813980db50"
       }
     ],
     "download": {
-      "name": "graphics-common-eb2386a617e9af8c.zip",
-      "sha256": "dda7a455981c8764adab846c263c42193fe549bc58b35d423e76bff200f1b80e",
-      "url": "https://github.com/triwinds/ns-emu-tools-runtimes/releases/download/graphics-common-eb2386a617e9af8c/graphics-common-eb2386a617e9af8c.zip"
+      "name": "graphics-common-6348434b9e357b29.zip",
+      "sha256": "ff358ca034aa7c497c261d51618bd1d38740a53a92d93d14e28f72581e5832fb",
+      "url": "https://github.com/triwinds/ns-emu-tools-runtimes/releases/download/graphics-common-6348434b9e357b29/graphics-common-6348434b9e357b29.zip"
     }
   },
   "nvidia": {

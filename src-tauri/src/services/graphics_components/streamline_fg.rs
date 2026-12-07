@@ -50,6 +50,8 @@ pub struct FgPreflight {
     /// File installation state is separate from live frame-generation state.
     installation_state: &'static str,
     runtime_state: &'static str,
+    vfg_runtime_ready: bool,
+    vfg_component_ready: bool,
 }
 
 pub(super) fn file_digest(path: &Path) -> Result<String, String> {
@@ -313,6 +315,8 @@ pub fn detect(executable: PathBuf, graphics_api: GraphicsApi) -> Result<FgPrefli
     Ok(FgPreflight {
         planned_destination: streamline_install::planned(&executable),
         installation_state: streamline_install::state(&executable),
+        vfg_runtime_ready: streamline_install::vfg_runtime().is_ok(),
+        vfg_component_ready: streamline_install::vfg_component(&executable),
         executable,
         checked_at: chrono::Utc::now().to_rfc3339(),
         target_version: build_test.as_ref().map(|record| record.version),
@@ -409,6 +413,8 @@ mod tests {
             planned_destination: PathBuf::new(),
             installation_state: "installed",
             runtime_state: "unknown",
+            vfg_runtime_ready: false,
+            vfg_component_ready: false,
             component_update_pending: false,
         };
         let latest = super::super::streamline_update::tests::fixture();

@@ -17,6 +17,7 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
     let xess = launch_backend(args)?;
     let (mut layer, mut session, mut game, mut runtime) = (None, None, None, None);
     let mut xess_runtime = None;
+    let mut vfg_runtime = None;
     let mut fg_switchable = false;
     let mut target = None;
     let mut expected_target_hash = None;
@@ -252,6 +253,7 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
             Some("--game") => &mut game,
             Some("--runtime") => &mut runtime,
             Some("--xess-runtime") => &mut xess_runtime,
+            Some("--vfg-runtime") => &mut vfg_runtime,
             Some("--nr-runtime") => &mut nr_runtime,
             Some("--nr-bridge") => &mut nr_bridge,
             Some("--validation-dir") => &mut validation_dir,
@@ -362,6 +364,50 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
     };
     let layer = dunce::canonicalize(layer.ok_or("missing --layer")?)?;
     let hybrid = advanced.fg.backend == streamline_probe_layer::advanced_settings::FgBackend::Xess;
+    let vfg = advanced.fg.backend == streamline_probe_layer::advanced_settings::FgBackend::Vfg;
+    let _vfg_files = if vfg {
+        if !cfg!(feature = "nvidia-vfg") || !graphics_launch || xess || fg_switchable {
+            return Err("VFG requires the NVIDIA graphics component with VFG support".into());
+        }
+        let bytes = fs::read(&layer)?;
+        let marker = streamline_probe_layer::advanced_settings::VFG_MARKER;
+        if !bytes.windows(marker.len()).any(|v| v == marker) {
+            return Err("selected graphics component does not support VFG".into());
+        }
+        let dir = dunce::canonicalize(vfg_runtime.as_ref().ok_or("missing --vfg-runtime")?)?;
+        let manifest: Value =
+            serde_json::from_str(include_str!("../../streamline-vfg-runtime.json"))?;
+        let files = manifest["files"]
+            .as_object()
+            .ok_or("invalid VFG runtime manifest")?;
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+                && !files.contains_key(&entry.file_name().to_string_lossy().into_owned())
+            {
+                return Err("unexpected DLL in the VFG runtime directory".into());
+            }
+        }
+        let paths: Vec<_> = files.keys().map(|name| dir.join(name)).collect();
+        let handles = streamline_probe_layer::runtime_files::hold(
+            &paths,
+            streamline_probe_layer::runtime_files::Access::Runtime,
+        )?;
+        for (name, digest) in files {
+            if hash(&dir.join(name))? != digest.as_str().ok_or("invalid VFG runtime hash")? {
+                return Err(format!("VFG runtime hash mismatch: {name}").into());
+            }
+        }
+        vfg_runtime = Some(dir);
+        handles
+    } else if vfg_runtime.is_some() {
+        return Err("--vfg-runtime requires the VFG backend".into());
+    } else {
+        Vec::new()
+    };
     let mut hybrid_paths = Vec::new();
     if hybrid || fg_switchable {
         if !cfg!(feature = "hybrid-xess-fg") || !graphics_launch {
@@ -692,7 +738,7 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
     if let Some(old) = std::env::var_os("VK_LAYER_PATH") {
         paths.extend(std::env::split_paths(&old));
     }
-    let disable = if native_nr {
+    let disable = if native_nr || vfg {
         "~implicit~".into()
     } else {
         match std::env::var("VK_LOADER_LAYERS_DISABLE") {
@@ -841,6 +887,10 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
         fg || native_nr || graphics_launch,
         game.as_deref(),
     );
+    command.env_remove("NS_EMU_VFG_RUNTIME");
+    if let Some(dir) = &vfg_runtime {
+        command.env("NS_EMU_VFG_RUNTIME", dir);
+    }
     #[cfg(feature = "sdk-bridge")]
     if !xess {
         command

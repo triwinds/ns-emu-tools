@@ -318,7 +318,7 @@ pub(super) unsafe fn present(
         }
         let backend_changed = false;
         #[cfg(feature = "hybrid-xess-fg")]
-        let backend_changed = if crate::dual_fg_enabled()
+        let backend_changed = if crate::fg_backend_switch_supported()
             && crate::dual_fg::xess()
                 != (fg_options.backend == crate::advanced_settings::FgBackend::Xess)
         {
@@ -343,7 +343,7 @@ pub(super) unsafe fn present(
         let sleep_frame_limit_us = chain.applied_frame_limit_us;
         let begin_started = Instant::now();
         checked(
-            if crate::xess_output() {
+            if crate::native_fg_output() {
                 probe_fg_begin_unpaced(&api, frame, &mut token)
             } else {
                 probe_fg_begin(&api, frame, &mut token)
@@ -436,8 +436,12 @@ pub(super) unsafe fn present(
             Some([_, _, w, h]) if w < s.minimum || h < s.minimum => Some("fg_region_too_small"),
             _ => None,
         };
-        let off_reason = if crate::xess_output() {
-            Some("xess_fg_output")
+        let off_reason = if crate::native_fg_output() {
+            Some(if crate::vfg_selected() {
+                "vfg_output"
+            } else {
+                "xess_fg_output"
+            })
         } else {
             crate::target_fg_gate::Inputs {
                 status: s.status,
@@ -846,7 +850,7 @@ pub(super) unsafe fn present(
             checked(probe_fg_marker(&api, token, 4), "present start")?;
         }
         crate::target_window::active(on || chain.was_on);
-        let requested_frame_limit_us = if crate::xess_output() {
+        let requested_frame_limit_us = if crate::native_fg_output() {
             0
         } else if chain.reflex_ab {
             crate::target_fg_gate::frame_limit_us(on, chain.on_frames)
@@ -854,7 +858,7 @@ pub(super) unsafe fn present(
             fg_options.frame_limit_us()
         };
         // Unsupported multipliers never reach the SDK, even while FG is off.
-        let effective_fg = if crate::xess_output() {
+        let effective_fg = if crate::native_fg_output() {
             crate::advanced_settings::FgOptions {
                 mode: crate::advanced_settings::FgMode::Fixed,
                 multiplier: 2,
@@ -1020,7 +1024,7 @@ pub(super) unsafe fn present(
             "feedback":"streamline_present_count","perOutputDisableFlagAvailable":false}),
         );
         #[cfg(feature = "hybrid-xess-fg")]
-        if crate::xess_output() {
+        if crate::native_fg_output() {
             if let Some(mut status) = crate::xess_fg::hybrid_status() {
                 status["options"] = json!(effective_fg);
                 status["requestedOptions"] = json!(fg_options);
@@ -1030,8 +1034,12 @@ pub(super) unsafe fn present(
         }
         crate::live::sr_applied(sr_mode, sr_revision, sr_preset, sr_options);
         crate::live::frame(
-            if crate::xess_output() { requested } else { on },
-            if crate::xess_output() {
+            if crate::native_fg_output() {
+                requested
+            } else {
+                on
+            },
+            if crate::native_fg_output() {
                 if requested {
                     None
                 } else {

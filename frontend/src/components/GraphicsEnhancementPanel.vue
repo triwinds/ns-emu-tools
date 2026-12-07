@@ -9,10 +9,10 @@ import GraphicsAdvancedDialog from './GraphicsAdvancedDialog.vue'
 import { useConfigStore } from '@/stores/ConfigStore'
 import { updateSetting } from '@/utils/tauri'
 import { graphicsCommand, type GraphicsApi } from '@/utils/graphics'
-import { graphicsAdvanced } from '@/utils/graphicsAdvanced'
+import { graphicsAdvanced, vfgOptions, type VfgOptions } from '@/utils/graphicsAdvanced'
 import type { GraphicsGpu } from '@/utils/graphicsGpu'
 import { liveStreamlineFg } from '@/utils/streamlineFg'
-import { graphicsRoute, readGraphicsSelection, fgEngineNeedsRestart, type GraphicsSelection, type GraphicsEngine } from '@/utils/graphicsPipeline'
+import { graphicsRoute, readGraphicsSelection, fgEngineNeedsRestart, type GraphicsSelection, type FgEngine } from '@/utils/graphicsPipeline'
 
 const props = defineProps<{ executable: string; api: GraphicsApi; disabled: boolean; gpu: GraphicsGpu | null }>()
 const emit = defineEmits<{ busy: [value: boolean] }>()
@@ -36,12 +36,13 @@ watch([xe, () => props.gpu, () => config.config.setting.other], () => {
   initialized.value = true
 }, { immediate: true })
 const nrEnabled = computed(() => !!config.config.setting.other?.streamline_nr)
+const vfgSelected = computed(() => selection.value.fgEngine === 'vfg')
 const route = computed(() => {
   const value = graphicsRoute(selection.value, nrEnabled.value)
   // Prefer the dual-engine NVIDIA session when both components are installed.
   const dual = props.gpu?.hasNvidia && (props.gpu.fgMaxMultiplier ?? 0) >= 2
     && !(selection.value.srEnabled && selection.value.srEngine === 'xess')
-    && selection.value.fgEnabled && nv.value?.installed && xe.value?.report?.installed
+    && selection.value.fgEnabled && !vfgSelected.value && nv.value?.installed && xe.value?.report?.installed
   return dual ? { ...value, nvidia: true } : value
 })
 const busy = ref(false)
@@ -58,6 +59,28 @@ const memoryWarning = ref('')
 const sizingOpen = ref(false)
 const maintenanceOpen = ref(false)
 const xessAdvanced = ref(false)
+const vfgAdvanced = ref(false)
+const vfgSettings = computed(() => vfgOptions(config.config.setting.other?.streamline_advanced?.vfg))
+const vfgApplied = computed(() => nv.value?.live.connected ? nv.value.live.fg?.vfgOptions : undefined)
+const vfgCanApply = computed(() => nv.value?.live.connected && nv.value.live.vfgLiveSettingsSupported)
+const vfgRevision = ref<number | null>(null)
+const vfgFeedback = ref('')
+const vfgApplyFailed = ref(false)
+let vfgTimer: ReturnType<typeof setTimeout> | undefined
+onBeforeUnmount(() => clearTimeout(vfgTimer))
+watch([() => nv.value?.live.fg, vfgRevision], ([fg, revision]) => {
+  if (!revision || (fg?.vfgRevision ?? 0) < revision) return
+  clearTimeout(vfgTimer)
+  vfgRevision.value = null
+  vfgApplyFailed.value = !!fg?.vfgSettingsRejected
+  vfgFeedback.value = vfgApplyFailed.value ? '模型加载失败，本次运行保留上一次应用的设置。' : '新设置已在本次运行中生效。'
+})
+const vfgQualities = [
+  { title: '低', value: 'low', hint: 'GPU 开销较低，适合补帧经常赶不上输出节奏时。' },
+  { title: '中', value: 'medium', hint: '默认档位，平衡运动画质和 GPU 开销。' },
+  { title: '高', value: 'high', hint: '使用计算量更大的模型。GPU 繁忙时可能跳过部分补帧。' },
+] as const
+const vfgQuality = computed(() => vfgQualities.find(item => item.value === vfgSettings.value.quality))
 const pauseError = ref('')
 const pauseRevision = ref<number | null>(null)
 const switchRevision = ref<number | null>(null)
@@ -68,29 +91,42 @@ const sizing = computed(() => ({ scalePercent: inputScale.value, maxEdge: inputC
 const runtimeSizing = computed(() => nv.value?.live.connected ? nv.value.live.inputScale : xe.value?.live.connected ? xe.value.live.runtime?.inputScale : undefined)
 const nvRunning = computed(() => !!nv.value?.live.connected || ['launching', 'started', 'running'].includes(nv.value?.live.launchState ?? ''))
 const running = computed(() => nvRunning.value || xe.value?.running || xe.value?.live.connected)
-const runningFgEngine = computed<GraphicsEngine | null>(() => nvRunning.value && nv.value?.live.fg
+const runningFgEngine = computed<FgEngine | null>(() => nvRunning.value && nv.value?.live.fg
   ? nv.value.live.fg.backend ?? 'dlss'
   : (xe.value?.running || xe.value?.live.connected) && xe.value.live.availableFg ? 'xess' : null)
+const sameVfgSession = computed(() => vfgSelected.value && runningFgEngine.value === 'vfg')
 const canSwitchFg = computed(() => !!nv.value?.live.connected && !!nv.value.live.fgBackendSwitchSupported
+  && !vfgSelected.value && runningFgEngine.value !== 'vfg'
   && !(selection.value.srEnabled && selection.value.srEngine === 'xess'))
 const fgRestartPending = computed(() => fgEngineNeedsRestart(selection.value.fgEngine, runningFgEngine.value, canSwitchFg.value))
 const fgSwitchPending = computed(() => canSwitchFg.value && (runningFgEngine.value !== selection.value.fgEngine
   || (switchRevision.value !== null && (nv.value?.live.appliedRevision ?? 0) < switchRevision.value)))
 watch(fgSwitchPending, pending => { if (!pending) { clearTimeout(switchTimer); switchError.value = '' } })
-const engineName = (engine: GraphicsEngine | null) => engine === 'xess' ? 'XeSS FG' : engine === 'dlss' ? 'DLSS FG' : '等待运行状态'
+const engineName = (engine: FgEngine | null) => engine === 'vfg' ? 'NVIDIA VFG' : engine === 'xess' ? 'XeSS FG' : engine === 'dlss' ? 'DLSS FG' : '等待运行状态'
 const oldFgPaused = computed(() => nvRunning.value
   ? nv.value?.live.connected && nv.value.live.fresh && nv.value.live.requested === false
     && (pauseRevision.value === null || (nv.value.live.appliedRevision ?? 0) >= pauseRevision.value)
   : xe.value?.live.connected && xe.value.live.runtime?.fgRequested === false && !xe.value.live.runtime.fgActive)
-watch(() => props.executable, () => { clearTimeout(switchTimer); pauseError.value = ''; pauseRevision.value = null; switchRevision.value = null; switchError.value = ''; xessAdvanced.value = false })
+watch(() => props.executable, () => { clearTimeout(switchTimer); pauseError.value = ''; pauseRevision.value = null; switchRevision.value = null; switchError.value = ''; xessAdvanced.value = false; vfgAdvanced.value = false })
+watch(() => props.executable, () => {
+  clearTimeout(vfgTimer)
+  vfgRevision.value = null
+  vfgFeedback.value = ''
+  vfgApplyFailed.value = false
+})
 const issue = computed(() => {
   if (props.api !== 'vulkan') return '画面增强仅支持 Vulkan，请在模拟器的图形设置中启用。'
   if (route.value.conflict) return nrEnabled.value
     ? 'XeSS Native AA 暂不能与 NR 组合。请关闭 NR，或将重建引擎改为 DLSS；如需 FG，请选择 XeSS FG。'
-    : 'XeSS Native AA 暂不能与 DLSS FG 组合。请将 FG 改为 XeSS，或将重建引擎改为 DLSS。'
+    : 'XeSS Native AA 请搭配 XeSS FG。也可将重建引擎改为 DLSS。'
   if (route.value.nvidia && !props.gpu?.hasNvidia) return '所选效果需要 NVIDIA 显卡。可选择 XeSS Native AA 与 XeSS FG，或关闭对应效果。'
   if (nrEnabled.value && !props.gpu?.nrSupported) return '当前显卡不支持 NR，请关闭 NR 后启动。'
   if (selection.value.srEnabled && selection.value.srEngine === 'dlss' && !props.gpu?.srSupported) return 'DLSS 重建需要 GeForce RTX 20／30／40／50 系列。'
+  if (route.value.nvidia && vfgSelected.value) {
+    if ((props.gpu?.fgMaxMultiplier ?? 0) < 2) return 'NVIDIA VFG 需要 GeForce RTX 40／50 系列。'
+    if (nv.value?.report && !nv.value.report.vfgRuntimeReady) return '请在工具旁的 graphics-components/vfg 目录准备 NVIDIA VFG 运行库。'
+    if (nv.value?.installed && !nv.value.report?.vfgComponentReady) return '请重新安装图形组件以使用新版 VFG。'
+  }
   if (route.value.nvidia && selection.value.fgEnabled && (props.gpu?.fgMaxMultiplier ?? 0) < 2) return '当前 NVIDIA 混合启动路径需要 RTX 40／50 才能启用 FG；仅使用 XeSS 效果可走独立启动路径。'
   const fg = graphicsAdvanced(config.config.setting.other?.streamline_advanced).fg
   if (selection.value.fgEnabled && selection.value.fgEngine === 'dlss'
@@ -99,12 +135,12 @@ const issue = computed(() => {
 })
 const ready = computed(() => (!route.value.nvidia || (nv.value?.installed && nv.value.canUse)) && (!route.value.xess || (xe.value?.report?.installed && xe.value.report.targetReady)))
 const canLaunch = computed(() => !locked.value && !!props.executable && props.api === 'vulkan' && route.value.any && !issue.value && ready.value && !running.value)
-const routeLabel = computed(() => [nrEnabled.value ? 'NR' : '', selection.value.srEnabled ? selection.value.srEngine === 'dlss' ? 'DLSS SR / DLAA' : 'XeSS Native AA' : '', selection.value.fgEnabled ? `${selection.value.fgEngine === 'dlss' ? 'DLSS' : 'XeSS'} FG` : ''].filter(Boolean).join(' → ') || '尚未启用效果')
+const routeLabel = computed(() => [nrEnabled.value ? 'NR' : '', selection.value.srEnabled ? selection.value.srEngine === 'dlss' ? 'DLSS SR / DLAA' : 'XeSS Native AA' : '', selection.value.fgEnabled ? engineName(selection.value.fgEngine) : ''].filter(Boolean).join(' → ') || '尚未启用效果')
 const restartPending = computed(() => fgRestartPending.value || (nv.value?.live.connected
-  ? (!route.value.nvidia && !canSwitchFg.value) || ((nv.value.live.fg?.backend ?? 'dlss') !== selection.value.fgEngine && !canSwitchFg.value)
+  ? (!route.value.nvidia && !canSwitchFg.value && !sameVfgSession.value) || ((nv.value.live.fg?.backend ?? 'dlss') !== selection.value.fgEngine && !canSwitchFg.value)
   : !!xe.value?.live.connected && (route.value.nvidia || (selection.value.srEnabled && !xe.value.live.availableNativeAa) || (selection.value.fgEnabled && !xe.value.live.availableFg))))
 const srEngines = [{ title: 'DLSS SR / DLAA', value: 'dlss' }, { title: 'XeSS Native AA', value: 'xess' }]
-const fgEngines = [{ title: 'DLSS FG', value: 'dlss' }, { title: 'XeSS FG · 2×', value: 'xess' }]
+const fgEngines = [{ title: 'DLSS FG', value: 'dlss' }, { title: 'XeSS FG · 2×', value: 'xess' }, { title: 'NVIDIA VFG · 2×', value: 'vfg' }]
 const message = (e: unknown) => e instanceof Error ? e.message : String(e)
 async function work(action: () => Promise<void>) {
   if (locked.value) return
@@ -139,7 +175,7 @@ async function change(patch: Partial<GraphicsSelection>) {
     if (restartPending.value || issue.value) return
     try {
       if (canSwitchFg.value && !nv.value?.live.fresh) throw new Error('当前游戏画面未就绪，请恢复游戏画面后重试')
-      if (nv.value?.live.connected && nv.value.live.fresh && (route.value.nvidia || canSwitchFg.value)) {
+      if (nv.value?.live.connected && nv.value.live.fresh && (route.value.nvidia || canSwitchFg.value || sameVfgSession.value)) {
         const other = config.config.setting.other
         const result = await liveStreamlineFg(props.executable, selection.value.fgEnabled,
           selection.value.srEnabled && selection.value.srEngine === 'dlss' ? other.streamline_sr_mode ?? 'balanced' : 'off',
@@ -181,7 +217,41 @@ async function pausePreviousFg() {
 }
 function showFgOptions() {
   if (selection.value.fgEngine === 'xess') xessAdvanced.value = true
+  else if (vfgSelected.value) { error.value = ''; vfgAdvanced.value = true }
   else nvidia.value?.showFgOptions()
+}
+async function saveVfg(patch: Partial<VfgOptions>) {
+  await work(async () => {
+    const executable = props.executable
+    const other = config.config.setting.other
+    const settings = { ...vfgSettings.value, ...patch }
+    const advanced = { ...graphicsAdvanced(other.streamline_advanced), vfg: settings }
+    await updateSetting({ ...config.config.setting, other: { ...other, streamline_advanced: advanced } })
+    other.streamline_advanced = advanced
+    if (executable !== props.executable) return
+    clearTimeout(vfgTimer)
+    vfgRevision.value = null
+    vfgApplyFailed.value = false
+    if (!vfgCanApply.value) {
+      vfgFeedback.value = '设置已保存，下次以画面增强启动时应用。'
+      return
+    }
+    try {
+      const result = await liveStreamlineFg(executable, undefined, undefined, undefined, undefined, undefined, undefined, { vfg: settings })
+      if (executable !== props.executable) return
+      if (!result.sentVfgRevision) throw new Error('游戏未确认收到设置。')
+      vfgRevision.value = result.sentVfgRevision
+      vfgFeedback.value = '正在将新设置应用到本次运行…'
+      vfgTimer = setTimeout(() => {
+        vfgApplyFailed.value = true
+        vfgFeedback.value = '设置已保存，游戏尚未确认应用。请恢复游戏画面后重试。'
+      }, 15000)
+    } catch (e) {
+      if (executable !== props.executable) return
+      vfgApplyFailed.value = true
+      vfgFeedback.value = `设置已保存，实时应用失败。 ${message(e)}`
+    }
+  })
 }
 async function saveInput(scalePercent: number, maxEdge: number) {
   await work(async () => {
@@ -347,7 +417,7 @@ async function refresh() {
             :items="fgEngines"
             label="帧生成引擎"
             variant="outlined"
-            :hint="canSwitchFg ? '当前会话支持实时切换 DLSS FG 与 XeSS FG。' : '同时安装两套组件后，以 NVIDIA 画面增强启动可实时切换 FG；旧会话需重新启动一次。'"
+            :hint="vfgSelected || runningFgEngine === 'vfg' ? '切换到或离开 VFG 时，需重新启动模拟器。' : canSwitchFg ? '当前会话支持实时切换 DLSS FG 与 XeSS FG。' : '同时安装两套组件后，以 NVIDIA 画面增强启动可实时切换 FG；旧会话需重新启动一次。'"
             persistent-hint
             :disabled="locked"
             @update:model-value="change({ fgEngine: $event })"
@@ -363,8 +433,11 @@ async function refresh() {
         <p v-if="selection.fgEngine === 'dlss'">
           {{ nv?.fgSummary }}。2× 需要 RTX 40／50；更高倍数和动态模式需要 RTX 50。
         </p>
-        <p v-else>
+        <p v-else-if="selection.fgEngine === 'xess'">
           固定 2×，使用 XeLL 控制节奏。沿用零运动向量和固定深度；可接在 DLSS SR／DLAA 后使用。
+        </p>
+        <p v-else>
+          固定 2×，当前选中{{ vfgQuality?.title }}档。支持 Windows、RTX 40／50 系列和 Vulkan SDR 输出。
         </p>
         <v-alert
           v-if="fgSwitchPending"
@@ -473,12 +546,12 @@ async function refresh() {
         />
         <div><strong>NVIDIA 画面增强</strong><p>{{ nv?.status ?? '等待检查' }}<span v-if="route.nvidia">，当前组合需要</span></p></div>
         <v-btn
-          v-if="!nv?.installed"
+          v-if="!nv?.installed || (vfgSelected && !nv?.report?.vfgComponentReady)"
           variant="tonal"
           :disabled="locked || !!running || !nv?.report || (nv.report.installationState !== 'damaged' && (!nv.canUse || !nv.report.packageAvailable))"
           @click="nvidia?.operate(nv?.report?.installationState === 'damaged' ? 'uninstall' : 'install')"
         >
-          {{ nv?.report?.installationState === 'damaged' ? '移除损坏安装' : '安装组件' }}
+          {{ nv?.report?.installationState === 'damaged' ? '移除损坏安装' : nv?.installed ? '重新安装组件' : '安装组件' }}
         </v-btn>
         <v-btn
           variant="text"
@@ -615,7 +688,7 @@ async function refresh() {
       class="xess-session"
       aria-label="NVIDIA 本次运行"
     >
-      <h3>本次运行：{{ nv.live.fg?.backend === 'xess' ? 'DLSS 与 XeSS' : 'NVIDIA' }}</h3><p :role="nv.live.launchState === 'failed' ? 'alert' : 'status'">
+      <h3>本次运行：{{ nv.live.fg?.backend ? engineName(nv.live.fg.backend) : 'NVIDIA' }}</h3><p :role="nv.live.launchState === 'failed' ? 'alert' : 'status'">
         {{ nv.live.launchMessage || (nvRunning ? '模拟器已启动，等待游戏画面和实际增强状态。' : '本次会话已结束。') }}
       </p>
     </section>
@@ -677,6 +750,76 @@ async function refresh() {
       :disabled="disabled"
       @busy="xeBusy = $event"
     />
+    <GraphicsAdvancedDialog
+      v-model="vfgAdvanced"
+      title="NVIDIA VFG 高级设置"
+      title-id="vfg-advanced-title"
+      :description="vfgCanApply
+        ? '设置自动保存，并应用到本次运行。加载模型时可能短暂只显示原始帧。'
+        : '设置自动保存。通过新版组件启动 VFG 会话后可实时调整。'"
+      :busy="busy"
+    >
+      <v-select
+        :model-value="vfgSettings.quality"
+        :items="vfgQualities"
+        label="补帧质量"
+        variant="outlined"
+        :hint="vfgQuality?.hint"
+        persistent-hint
+        :disabled="locked"
+        @update:model-value="saveVfg({ quality: $event })"
+      />
+      <v-switch
+        :model-value="vfgSettings.automaticShotDetection"
+        label="自动检测场景切换"
+        color="primary"
+        hide-details
+        :disabled="locked"
+        @update:model-value="saveVfg({ automaticShotDetection: !!$event })"
+      />
+      <p class="quality-note">
+        检测到切镜时，显示当前原始画面，减少跨场景插值造成的混影。
+      </p>
+      <p
+        v-if="vfgApplied"
+        class="quality-note"
+      >
+        本次运行使用{{ vfgQualities.find(item => item.value === vfgApplied?.quality)?.title }}档，场景切换检测{{ vfgApplied.automaticShotDetection ? '已开启' : '已关闭' }}。
+      </p>
+      <v-alert
+        v-if="vfgFeedback"
+        :type="vfgApplyFailed ? 'warning' : 'info'"
+        variant="tonal"
+        density="compact"
+        class="mt-3"
+        :text="vfgFeedback"
+      />
+      <v-alert
+        v-if="error"
+        type="error"
+        density="compact"
+        class="mt-3"
+      >
+        {{ error }}
+      </v-alert>
+      <template #actions>
+        <v-btn
+          v-if="vfgCanApply && vfgApplyFailed"
+          variant="text"
+          :disabled="locked"
+          @click="saveVfg({})"
+        >
+          重试应用
+        </v-btn>
+        <v-btn
+          variant="text"
+          :disabled="locked"
+          @click="saveVfg(vfgOptions())"
+        >
+          恢复默认
+        </v-btn>
+      </template>
+    </GraphicsAdvancedDialog>
     <GraphicsAdvancedDialog
       v-model="xessAdvanced"
       title="XeSS FG 高级配置"

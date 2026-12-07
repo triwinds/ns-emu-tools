@@ -1,0 +1,13 @@
+{
+  "wheel": {
+    "url": "https://pypi.nvidia.com/nvidia-vfx/nvidia_vfx-0.2.0.0-cp311-cp311-win_amd64.whl",
+    "sha256": "5aaf6a42bc6b6dbbf52fcb714194c994a6893cbbf7ada38bc2165a1f83e4a6fc"
+  },
+  "files": {
+    "cudart64_12.dll": "663b5fe65aa6c654b8b085a879f49deb19f2cb033b8f2ff8dffd06cdefe0d1db",
+    "NVCVImage.dll": "689a64586c804468127647b7ed24acc36a9a9780502ffe95ad11aa4fe3286a39",
+    "nvngxruntime.dll": "d2dbd1993000a2eed2c7ad8cd417ffc738ea180003daacf190e737121869d637",
+    "NVVideoEffects.dll": "c6b042fc57bdb6bea88c9c52cb951582377d3f1643acf52a52d197195a1ea8f4",
+    "nvVFXVideoFrameGeneration.dll": "270cf4fff9329908f9770d306cb51b910ee04323af5520cd02a98a2e22aba795"
+  }
+}

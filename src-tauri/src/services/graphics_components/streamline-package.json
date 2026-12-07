@@ -2,8 +2,8 @@
   "schema_version": 2,
   "launcher_protocol": 2,
   "native_nr": true,
-  "version": "local-graphics-eb2386a617e9af8c-63330fa934adb0bd",
-  "common_version": "graphics-common-eb2386a617e9af8c",
+  "version": "local-graphics-6348434b9e357b29-63330fa934adb0bd",
+  "common_version": "graphics-common-6348434b9e357b29",
   "files": [
     {
       "name": "LICENSE-DLSS.txt",

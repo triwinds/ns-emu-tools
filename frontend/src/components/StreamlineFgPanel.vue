@@ -12,10 +12,11 @@ import type { GraphicsApi } from '@/utils/graphics'
 import type { GraphicsGpu } from '@/utils/graphicsGpu'
 import { detectStreamlineFg, operateStreamlineFg, liveStreamlineFg, type FgLive, type FgCheck, type FgPreflight } from '@/utils/streamlineFg'
 import { graphicsAdvanced, opticalFlowOptions, type FgOptions } from '@/utils/graphicsAdvanced'
+import type { FgEngine } from '@/utils/graphicsPipeline'
 
 const emit = defineEmits<{ busy: [value: boolean] }>()
 const activeAction = ref<'install' | 'launch' | 'uninstall' | null>(null)
-const props = defineProps<{ executable: string; api: GraphicsApi; disabled: boolean; gpu: GraphicsGpu; unified?: boolean; selectedFgBackend?: 'dlss' | 'xess' }>()
+const props = defineProps<{ executable: string; api: GraphicsApi; disabled: boolean; gpu: GraphicsGpu; unified?: boolean; selectedFgBackend?: FgEngine }>()
 const configStore = useConfigStore()
 const progress = useProgressStore()
 const savingNvof = ref(false)
@@ -90,7 +91,7 @@ const xessFgSelected = computed(() => advancedOptions.value.fg.backend === 'xess
 const hardwareIssue = computed(() =>
   (!props.gpu.nrSupported && configStore.config.setting.other?.streamline_nr)
   || (!props.gpu.srSupported && srEnabled.value)
-  || (fgEnabled.value && (!fgSupported.value || (!xessFgSelected.value && (advancedOptions.value.fg.multiplier > fgMaximum.value || (advancedOptions.value.fg.mode === 'dynamic' && fgMaximum.value < 3))))),
+  || (fgEnabled.value && (!fgSupported.value || ((advancedOptions.value.fg.backend ?? 'dlss') === 'dlss' && (advancedOptions.value.fg.multiplier > fgMaximum.value || (advancedOptions.value.fg.mode === 'dynamic' && fgMaximum.value < 3))))),
 )
 async function useSupportedEffects() {
   await saveGraphics({

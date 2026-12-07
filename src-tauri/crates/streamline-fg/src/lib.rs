@@ -22,16 +22,39 @@ pub(crate) fn hybrid_enabled() -> bool {
     feature = "xess-native-aa"
 ))]
 pub(crate) fn dual_fg_enabled() -> bool {
+    fg_backend_switch_supported() || vfg_selected()
+}
+#[cfg(any(
+    feature = "sdk-bridge",
+    feature = "xess-fg",
+    feature = "xess-native-aa"
+))]
+pub(crate) fn fg_backend_switch_supported() -> bool {
     cfg!(feature = "hybrid-xess-fg") && std::env::var("NS_EMU_FG_SWITCHABLE").as_deref() == Ok("1")
 }
 #[cfg(feature = "sdk-bridge")]
-pub(crate) fn xess_output() -> bool {
+pub(crate) fn native_fg_output() -> bool {
+    if vfg_selected() {
+        return true;
+    }
     #[cfg(all(windows, feature = "hybrid-xess-fg"))]
     if dual_fg_enabled() {
         return dual_fg::xess();
     }
     hybrid_enabled()
 }
+#[cfg(any(
+    feature = "sdk-bridge",
+    feature = "xess-fg",
+    feature = "xess-native-aa"
+))]
+pub(crate) fn vfg_selected() -> bool {
+    cfg!(feature = "nvidia-vfg") && std::env::var_os("NS_EMU_VFG_RUNTIME").is_some()
+}
+#[cfg(all(windows, feature = "nvidia-vfg"))]
+#[used]
+#[no_mangle]
+pub static nsEmuNvidiaVfgV4: [u8; b"NS_EMU_NVIDIA_VFG_V4".len()] = *b"NS_EMU_NVIDIA_VFG_V4";
 #[cfg(all(windows, feature = "hybrid-xess-fg"))]
 mod dual_fg;
 #[cfg(all(windows, feature = "hybrid-xess-fg"))]

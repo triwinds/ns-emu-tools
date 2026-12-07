@@ -19,6 +19,7 @@ pub const INPUT_SCALING_MARKER: &[u8] = b"NS_EMU_INPUT_SCALING_V1";
 pub const INPUT_SCALING_LIVE_MARKER: &[u8] = b"NS_EMU_INPUT_SCALING_LIVE_V1";
 pub const OPTICAL_FLOW_MARKER: &[u8] = b"NS_EMU_OPTICAL_FLOW_V1";
 pub const HYBRID_FG_MARKER: &[u8] = b"NS_EMU_DLSS_XESS_FG_V1";
+pub const VFG_MARKER: &[u8] = b"NS_EMU_NVIDIA_VFG_V4";
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -26,10 +27,19 @@ pub enum FgBackend {
     #[default]
     Dlss,
     Xess,
+    Vfg,
 }
 impl FgBackend {
     pub fn is_default(&self) -> bool {
         *self == Self::Dlss
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dlss => "dlss",
+            Self::Xess => "xess",
+            Self::Vfg => "vfg",
+        }
     }
 }
 
@@ -196,6 +206,8 @@ pub struct AdvancedSettings {
     pub nr: NrOptions,
     pub sr: SrOptions,
     pub fg: FgOptions,
+    #[serde(skip_serializing_if = "VfgOptions::is_default")]
+    pub vfg: VfgOptions,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -204,6 +216,7 @@ pub struct AdvancedUpdate {
     pub nr: Option<NrOptions>,
     pub sr: Option<SrOptions>,
     pub fg: Option<FgOptions>,
+    pub vfg: Option<VfgOptions>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -662,6 +675,44 @@ impl Default for SrOptions {
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+pub enum VfgQuality {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+impl VfgQuality {
+    pub fn sdk_mode(self) -> u32 {
+        match self {
+            Self::Low => 0,
+            Self::Medium => 1,
+            Self::High => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct VfgOptions {
+    pub quality: VfgQuality,
+    pub automatic_shot_detection: bool,
+}
+impl Default for VfgOptions {
+    fn default() -> Self {
+        Self {
+            quality: VfgQuality::Medium,
+            automatic_shot_detection: true,
+        }
+    }
+}
+impl VfgOptions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 pub enum FgMode {
     #[default]
     Fixed,
@@ -774,6 +825,25 @@ mod tests {
         assert_eq!(hybrid.backend, FgBackend::Xess);
         assert_eq!(serde_json::to_value(hybrid).unwrap()["backend"], "xess");
         assert!(serde_json::from_str::<FgOptions>(r#"{"backend":"both"}"#).is_err());
+    }
+    #[test]
+    fn vfg_defaults_preserve_legacy_settings_and_map_model_modes() {
+        use super::*;
+        let legacy: AdvancedSettings = serde_json::from_str(r#"{"fg":{"backend":"vfg"}}"#).unwrap();
+        assert_eq!(legacy.vfg.quality, VfgQuality::Medium);
+        assert!(legacy.vfg.automatic_shot_detection);
+        assert!(serde_json::to_value(legacy).unwrap().get("vfg").is_none());
+        for (quality, mode) in [("low", 0), ("medium", 1), ("high", 2)] {
+            let value =
+                serde_json::json!({"vfg": {"quality": quality, "automaticShotDetection": false}});
+            let settings: AdvancedSettings = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(settings.vfg.quality.sdk_mode(), mode);
+            assert!(!settings.vfg.automatic_shot_detection);
+            assert_eq!(serde_json::to_value(settings).unwrap()["vfg"], value["vfg"]);
+        }
+        assert!(
+            serde_json::from_str::<AdvancedSettings>(r#"{"vfg":{"quality":"ultra"}}"#).is_err()
+        );
     }
     #[test]
     fn optical_flow_defaults_roundtrip_bounds_and_startup_only_contract() {

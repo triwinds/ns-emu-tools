@@ -180,12 +180,12 @@ pub(super) unsafe fn configure_tuned(
                 ],
                 1,
             ),
-            mode: if crate::xess_output() {
+            mode: if crate::native_fg_output() {
                 0
             } else {
                 tuning.reflex.sdk_value()
             },
-            frame_limit_us: if crate::xess_output() {
+            frame_limit_us: if crate::native_fg_output() {
                 0
             } else {
                 frame_limit_us
