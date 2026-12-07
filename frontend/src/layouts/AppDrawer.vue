@@ -17,6 +17,7 @@ import {useEmitter} from "@/plugins/mitt";
 import {useDisplay, useTheme} from "vuetify";
 import {useConfigStore} from "@/stores/ConfigStore";
 import {openUrlWithDefaultBrowser} from "@/utils/common";
+import {ns2Emulators} from "@/utils/ns2Emulators";
 import {updateLastOpenEmuPage} from "@/utils/tauri";
 
 
@@ -28,7 +29,7 @@ const configStore = useConfigStore()
 import router from "@/router";
 
 const theme = useTheme()
-const emulatorPages = ['yuzu', 'ryujinx', 'ns2/lichii', 'ns2/eglantine']
+const emulatorPages = ['yuzu', 'ryujinx', ...Object.keys(ns2Emulators).map(emulator => `ns2/${emulator}`)]
 
 watch(() => router.currentRoute.value.path, path => {
   if (path.startsWith('/ns2/') && !open.value.includes('ns2')) open.value.push('ns2')
@@ -115,8 +116,22 @@ function openReleasePage() {
             </template>
           </v-list-item>
         </template>
-        <v-list-item to="/ns2/lichii" title="Lichii" />
-        <v-list-item to="/ns2/eglantine" title="Eglantine" />
+        <v-list-item
+          v-for="({ name, icon }, emulator) in ns2Emulators"
+          :key="emulator"
+          :to="`/ns2/${emulator}`"
+          :title="name"
+        >
+          <template #prepend>
+            <img
+              :src="icon"
+              alt=""
+              class="my-prepend-box"
+              width="24"
+              height="24"
+            >
+          </template>
+        </v-list-item>
       </v-list-group>
 
       <v-list-item link to="/keys">

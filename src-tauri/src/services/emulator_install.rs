@@ -116,6 +116,7 @@ impl Replacement {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn replace_directory(&mut self, source: &Path, destination: &Path) -> AppResult<()> {
         if destination.exists() && !destination.is_dir() {
             return Err(AppError::DirectoryNotFound(
@@ -143,17 +144,39 @@ impl Replacement {
         destination: &Path,
         include: impl Fn(&std::ffi::OsStr) -> bool,
     ) -> AppResult<()> {
+        self.overlay_filtered(source, destination, |path| {
+            path.parent() != Some(destination) || include(path.file_name().unwrap_or_default())
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn overlay_filtered(
+        &mut self,
+        source: &Path,
+        destination: &Path,
+        include: impl Fn(&Path) -> bool,
+    ) -> AppResult<()> {
         for entry in fs::read_dir(source)? {
             let entry = entry?;
-            if include(&entry.file_name()) {
-                self.copy_entry(&entry.path(), &destination.join(entry.file_name()))?;
-            }
+            self.copy_entry(
+                &entry.path(),
+                &destination.join(entry.file_name()),
+                &include,
+            )?;
         }
         Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn copy_entry(&mut self, source: &Path, destination: &Path) -> AppResult<()> {
+    fn copy_entry(
+        &mut self,
+        source: &Path,
+        destination: &Path,
+        include: &impl Fn(&Path) -> bool,
+    ) -> AppResult<()> {
+        if !include(destination) {
+            return Ok(());
+        }
         if source.is_dir() {
             if source.symlink_metadata()?.file_type().is_symlink()
                 || destination
@@ -174,7 +197,7 @@ impl Replacement {
             }
             for entry in fs::read_dir(source)? {
                 let entry = entry?;
-                self.copy_entry(&entry.path(), &destination.join(entry.file_name()))?;
+                self.copy_entry(&entry.path(), &destination.join(entry.file_name()), include)?;
             }
         } else {
             if destination.is_dir() {
